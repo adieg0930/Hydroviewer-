@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Collect airport (ASOS) and DCP rain data from IEM for HydroViewer, one JSON file per NWS office.
+Runs on GitHub Actions. Standard library only."""
+import csv, io, json, os, sys, time, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
+
+CWAS = os.environ.get("CWAS", "PAH,MTR").replace(" ", "").upper().split(",")
+IEM = "https://mesonet.agron.iastate.edu"
+NOAA = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/MapServer"
+OUT = "site/data"
+LOOKBACK_HOURS = 27
+_last = 0.0
+
+
+def get(url, tries=3):
+    """Fetch text, at least 2.5 s apart so IEM is not hammered."""
+    global _last
+    for attempt in range(tries):
+        time.sleep(max(0.0, _last + 2.5 + attempt * 5 - time.time()))
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "HydroViewer-collector (GitHub Actions)"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except Exception as exc:
+            error = exc
+        finally:
+            _last = time.time()
+    raise RuntimeError(f"{error} for {url[:90]}")
+
+
+def get_json(url):
+    return json.loads(get(url))
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def stamp(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def in_ring(x, y, ring):
+    inside = False
+    for (x1, y1), (x2, y2) in zip((p[:2] for p in ring), (p[:2] for p in ring[1:] + ring[:1])):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def in_geometry(x, y, geom):
+    polys = [geom["coordinates"]] if geom["type"] == "Polygon" else geom["coordinates"]
+    return any(in_ring(x, y, p[0]) and not any(in_ring(x, y, h) for h in p[1:]) for p in polys)
+
+
+def cwa_info(cwa):
+    where = urllib.parse.quote(f"CWA='{cwa}'")
+    shapes = get_json(f"{NOAA}/1/query?where={where}&outFields=CWA&outSR=4326&f=geojson")["features"]
+    counties = get_json(f"{NOAA}/3/query?where={where}&outFields=STATE&returnGeometry=false&f=json")["features"]
+    states = sorted({c["attributes"]["STATE"] for c in counties if c["attributes"].get("STATE")})
+    if not shapes or not states:
+        raise RuntimeError(f"no boundary or states for {cwa}")
+    return [s["geometry"] for s in shapes], states
+
+
+def stations(states, kind, shapes, extra=""):
+    out = []
+    for st in states:
+        for f in get_json(f"{IEM}/geojson/network.py?network={st}_{kind}{extra}")["features"]:
+            lon, lat = f["geometry"]["coordinates"][:2]
+            if any(in_geometry(lon, lat, g) for g in shapes):
+                sid = str(f.get("id") or f["properties"].get("sid"))
+                out.append({"id": sid, "name": f["properties"].get("sname") or sid, "lon": lon, "lat": lat})
+    return out
+
+
+def collect_currents(cwa):
+    data = get_json(f"{IEM}/api/1/currents.json?wfo={cwa}")
+    if not isinstance(data.get("data"), list):
+        raise RuntimeError("unexpected currents reply")
+    return {"data": data}
+
+
+def collect_asos(sites):
+    end = datetime.now(timezone.utc)
+    q = [("data", "p01i"), ("tz", "Etc/UTC"), ("format", "onlycomma"), ("latlon", "yes"), ("report_type", "3"),
+         ("trace", "0.0001"), ("missing", "M"), ("sts", stamp(end - timedelta(hours=LOOKBACK_HOURS))), ("ets", stamp(end))]
+    q += [("station", s["id"]) for s in sites]
+    text = get(f"{IEM}/cgi-bin/request/asos.py?{urllib.parse.urlencode(q)}")
+    if "p01i" not in text[:500]:
+        raise RuntimeError("unexpected ASOS reply")
+    return {"csv": text}
+
+
+def parse_hads(text, reports):
+    rows = csv.reader(io.StringIO(text))
+    head = next(rows, [])
+    if head and "no results" in ",".join(head).lower():
+        return
+    if head[:2] != ["station", "utc_valid"]:
+        raise RuntimeError("unexpected DCP reply")
+    for row in rows:
+        if len(row) < 3:
+            continue
+        t = datetime.strptime(row[1][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        for key, value in zip(head[2:], row[2:]):
+            if not key.startswith(("PCI", "PPH")) or value == "":
+                continue
+            try:
+                number = float(value)
+            except ValueError:
+                continue
+            if number >= 0:
+                reports.setdefault(row[0], {}).setdefault(key, []).append([int(t.timestamp() * 1000), number])
+
+
+def collect_dcp(sites):
+    end = datetime.now(timezone.utc)
+    reports = {}
+    for i in range(0, len(sites), 25):
+        q = {"stations": ",".join(s["id"] for s in sites[i:i + 25]), "sts": stamp(end - timedelta(hours=LOOKBACK_HOURS)),
+             "ets": stamp(end + timedelta(minutes=5)), "what": "txt", "delim": "comma"}
+        parse_hads(get(f"{IEM}/cgi-bin/request/hads.py?{urllib.parse.urlencode(q)}"), reports)
+    return {"sites": sites, "reports": reports}
+
+
+def previous(cwa):
+    """The file published by the last run, so one failed download does not blank the data."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return {}
+    owner, name = repo.split("/", 1)
+    base = f"https://{owner.lower()}.github.io"
+    if name.lower() != f"{owner.lower()}.github.io":
+        base += f"/{name}"
+    try:
+        return json.loads(get(f"{base}/data/{cwa}.json?t={now_ms()}", tries=1))
+    except Exception:
+        return {}
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    good = 0
+    for cwa in CWAS:
+        old, result = previous(cwa), {"cwa": cwa}
+        try:
+            shapes, states = cwa_info(cwa)
+        except Exception as exc:
+            print(f"::warning::{cwa}: {exc}")
+            shapes, states = [], []
+        parts = {
+            "currents": lambda: collect_currents(cwa),
+            "asos": lambda: collect_asos(stations(states, "ASOS", shapes)),
+            "dcp": lambda: collect_dcp(stations(states, "DCP", shapes, "&has_attribute=HAS_PHOUR")),
+        }
+        for part, job in parts.items():
+            try:
+                if part != "currents" and not shapes:
+                    raise RuntimeError("no office boundary")
+                started = now_ms()
+                result[part] = {"at": started, **job()}
+                good += 1
+                extra = f", {len(result[part]['reports'])}/{len(result[part]['sites'])} sites reporting" if part == "dcp" else ""
+                print(f"{cwa} {part}: OK{extra}")
+            except Exception as exc:
+                print(f"::warning::{cwa} {part}: {exc}")
+                if part in old:
+                    result[part] = old[part]  # keeps its old time stamp
+        with open(f"{OUT}/{cwa}.json", "w") as fh:
+            json.dump(result, fh, separators=(",", ":"))
+    if not good:
+        sys.exit("Nothing could be downloaded; leaving the published site as it is.")
+
+
+if __name__ == "__main__":
+    main()
