@@ -1,0 +1,32 @@
+name: Collect rain data
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: collect
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download gauge data
+        run: python3 collect.py
+        env:
+          CWAS: "PAH,MTR"
+      - name: Add the program
+        run: cp index.html site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
