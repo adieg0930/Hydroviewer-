@@ -7367,7 +7367,7 @@
               fillColor: col,
               fillOpacity: 0.95
             });
-            mk.bindPopup(`<b>${s.lid}: ${s.name}</b><br>Status: <b style="color:${col};">${s.cat.toUpperCase()}</b><br>County: ${s.county}<br>Current Stage: <b>${s.cur.toFixed(2)} ft</b><br>Ac/Mi/Mo/Ma: ${s.stagesStr}<br>Departure: ${s.dep <= -999 ? '—' : `${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)} ft`}`);
+            mk.bindPopup(`<b>${s.lid}: ${s.name}</b><br>Status: <b style="color:${col};">${s.cat.toUpperCase()}</b><br>County: ${s.county}<br>Current Stage: <b>${s.cur.toFixed(2)} ft</b><br>Ac/Mi/Mo/Ma: ${s.stagesStr}<br>Departure: ${s.dep <= -999 ? '—' : `${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)} ft`}<br><button onclick="window.hvaHydro('${s.lid}')" style="margin-top:6px;padding:5px 10px;">Open hydrograph</button>`);
             mk.on('mouseover', () => showOppositePaneHydrograph(s, side === 'left' ? 'right' : 'left'));
             mk.on('mouseout',  () => hideHydrographs());
             mk.addTo(rGrp);
@@ -7535,7 +7535,7 @@
           <table class="hva-table">
             <thead>
               <tr>
-                <th data-sort="name">Stream Name (Hover for NWPS Hydrograph)</th>
+                <th data-sort="name">Stream Name (Hover to preview, click to open)</th>
                 <th data-sort="county">County</th>
                 <th>Ac/Mi/Mo/Ma</th>
                 <th data-sort="cur">Current Level</th>
@@ -7563,76 +7563,262 @@
         if (!stream) return;
         tr.addEventListener('mouseenter', () => showOppositePaneHydrograph(stream, oppSide));
         tr.addEventListener('mouseleave', () => hideHydrographs());
-        tr.addEventListener('click', () => { mapLeft.setView([stream.lat, stream.lon], 11); });
+        tr.addEventListener('click', () => { mapLeft.setView([stream.lat, stream.lon], 11); openHydrograph(stream); });
       });
     }
 
     const NWPS_STAGEFLOW_CACHE = new Map();
+    const HYDRO_COLORS = { action: '#facc15', minor: '#f97316', moderate: '#ef4444', major: '#d946ef' };
 
-    async function showOppositePaneHydrograph(stream, targetSide) {
-      const box = document.getElementById(targetSide === 'left' ? 'hydroOverlayLeft' : 'hydroOverlayRight');
-      if (!box) return;
-      box.classList.add('visible');
-      box.innerHTML = `<div style="font-weight:800;color:#72e8ff;margin-bottom:4px;">${stream.lid}: ${stream.name} — Fetching Live NOAA NWPS Stageflow...</div>`;
-
-      let series = NWPS_STAGEFLOW_CACHE.get(stream.lid);
-      if (!series) {
-        try {
-          const resp = await fetchWithTimeout(`https://api.water.noaa.gov/nwps/v1/gauges/${stream.lid}/stageflow`, {}, 7000);
-          const sj = await safeJson(resp);
-          if (sj) {
-            const obs = (sj?.observed?.data || []).slice(-36).map(d => ({ t: Date.parse(d.validTime), v: Number(d.primary), fcst: false }));
-            const fc  = (sj?.forecast?.data || []).slice(0, 24).map(d => ({ t: Date.parse(d.validTime), v: Number(d.primary), fcst: true }));
-            series = [...obs, ...fc].filter(p => Number.isFinite(p.v) && p.v > -50);
-            NWPS_STAGEFLOW_CACHE.set(stream.lid, series);
-          }
-        } catch (e) {}
-      }
-
-      if (!series || series.length < 2) {
-        series = [
-          { t: Date.now() - 24 * 3600000, v: stream.cur - 0.3, fcst: false },
-          { t: Date.now(), v: stream.cur, fcst: false },
-          { t: Date.now() + 24 * 3600000, v: stream.cur + 0.1, fcst: true }
-        ];
-      }
-
-      const vals = series.map(p => p.v);
-      if (stream.action) vals.push(stream.action);
-      if (stream.minor)  vals.push(stream.minor);
-      const minV = Math.min(...vals) - 0.5;
-      const maxV = Math.max(...vals) + 0.8;
-      const minT = series[0].t, maxT = series[series.length - 1].t || (minT + 1);
-
-      const W = 430, H = 145, padL = 36, padR = 10, padT = 12, padB = 20;
-      const xOf = t => padL + ((t - minT) / Math.max(1, maxT - minT)) * (W - padL - padR);
-      const yOf = v => padT + (1 - (v - minV) / Math.max(0.1, maxV - minV)) * (H - padT - padB);
-
-      const obsPts = series.filter(p => !p.fcst).map(p => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(' ');
-      const fcPts  = series.filter(p => p.fcst).map(p => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(' ');
-
-      const actLine = stream.action ? `<line x1="${padL}" y1="${yOf(stream.action)}" x2="${W - padR}" y2="${yOf(stream.action)}" stroke="#facc15" stroke-dasharray="4,3" stroke-width="1.2"/><text x="${padL + 3}" y="${yOf(stream.action) - 2}" fill="#facc15" font-size="8.5">Action ${stream.action}ft</text>` : '';
-      const minLine = stream.minor  ? `<line x1="${padL}" y1="${yOf(stream.minor)}"  x2="${W - padR}" y2="${yOf(stream.minor)}"  stroke="#f97316" stroke-dasharray="4,3" stroke-width="1.2"/><text x="${padL + 3}" y="${yOf(stream.minor) - 2}"  fill="#f97316" font-size="8.5">Minor ${stream.minor}ft</text>` : '';
-
-      box.innerHTML = `
-        <div style="display:flex;justify-content:space-between;font-size:10.5px;font-weight:800;color:#72e8ff;margin-bottom:3px;">
-          <span>${stream.lid}: ${stream.name}</span>
-          <span style="color:#ffeb3b;">Latest: ${stream.cur.toFixed(2)} ft</span>
-        </div>
-        <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="background:#030d18;border:1px solid #1e4973;border-radius:4px;">
-          ${actLine}
-          ${minLine}
-          <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="${obsPts}" />
-          ${fcPts ? `<polyline fill="none" stroke="#c084fc" stroke-dasharray="4,3" stroke-width="2.0" points="${fcPts}" />` : ''}
-          <text x="4" y="${padT + 6}" fill="#94a3b8" font-size="8.5">${maxV.toFixed(1)}ft</text>
-          <text x="4" y="${H - padB}" fill="#94a3b8" font-size="8.5">${minV.toFixed(1)}ft</text>
-          <text x="${padL}" y="${H - 5}" fill="#38bdf8" font-size="8.5">━━ Observed</text>
-          <text x="${padL + 85}" y="${H - 5}" fill="#c084fc" font-size="8.5">╌╌ NWPS Forecast</text>
-        </svg>
-      `;
+    async function loadHydroData(lid) {
+      const hit = NWPS_STAGEFLOW_CACHE.get(lid);
+      if (hit && Date.now() - hit.at < 300000) return hit.data;
+      const resp = await fetchWithTimeout(`https://api.water.noaa.gov/nwps/v1/gauges/${encodeURIComponent(lid)}/stageflow`, {}, 20000);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json();
+      const num = v => { const n = v === null || v === undefined ? NaN : Number(v); return Number.isFinite(n) && n > -900 ? n : null; };
+      const read = part => (part?.data || []).map(d => ({ t: Date.parse(d.validTime), p: num(d.primary), s: num(d.secondary) }))
+        .filter(d => Number.isFinite(d.t)).sort((a, b) => a.t - b.t);
+      const meta = json.observed?.data?.length ? json.observed : (json.forecast || {});
+      const data = {
+        obs: read(json.observed), fc: read(json.forecast),
+        pName: meta.primaryName || 'Stage', pUnit: meta.primaryUnits || 'ft',
+        sName: meta.secondaryName || 'Flow', sUnit: meta.secondaryUnits || 'kcfs'
+      };
+      NWPS_STAGEFLOW_CACHE.set(lid, { at: Date.now(), data });
+      return data;
     }
 
+    const hydroTime = t => new Date(t).toLocaleString([], { weekday: 'short', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+    function niceStep(span, n) {
+      const raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+      return mag * [1, 2, 5, 10].find(m => m * mag >= raw);
+    }
+
+    // Draws the chart and returns what the pointer handlers need. view = { from, to, key: 'p' | 's', allStages }
+    function drawHydro(host, stream, data, view, W, H) {
+      const key = view.key, unit = key === 'p' ? data.pUnit : data.sUnit;
+      const pick = rows => rows.filter(d => d[key] !== null && d.t >= view.from && d.t <= view.to);
+      const obs = pick(data.obs), fc = pick(data.fc), all = [...obs, ...fc];
+      if (!all.length) { host.innerHTML = '<div style="padding:30px;text-align:center;color:#94a3b8;">No data in this time range.</div>'; return null; }
+
+      const stages = key === 'p' ? ['action', 'minor', 'moderate', 'major'].filter(k => Number.isFinite(stream[k])).map(k => [k, stream[k]]) : [];
+      let lo = Math.min(...all.map(d => d[key])), hi = Math.max(...all.map(d => d[key]));
+      const pad = Math.max((hi - lo) * 0.15, key === 'p' ? 0.5 : Math.max(Math.abs(hi) * 0.05, 0.05));
+      lo -= pad; hi += pad;
+      // always show the next flood stage above the water, or every stage on request
+      const next = stages.find(([, v]) => v >= hi - pad);
+      if (view.allStages && stages.length) hi = Math.max(hi, stages[stages.length - 1][1] + pad);
+      else if (next) hi = Math.max(hi, next[1] + pad * 0.6);
+
+      const L0 = 50, R = 14, T = 14, B = 30, pw = W - L0 - R, ph = H - T - B;
+      const x = t => L0 + (t - view.from) / Math.max(1, view.to - view.from) * pw;
+      const y = v => T + (1 - (v - lo) / (hi - lo)) * ph;
+      let svg = '';
+
+      stages.forEach(([k, v], i) => {
+        const top = Math.min(hi, i + 1 < stages.length ? stages[i + 1][1] : hi);
+        if (v >= hi || top <= lo) return;
+        svg += `<rect x="${L0}" y="${y(top)}" width="${pw}" height="${y(Math.max(lo, v)) - y(top)}" fill="${HYDRO_COLORS[k]}" opacity="0.13"/>`;
+        if (v > lo) svg += `<line x1="${L0}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="${HYDRO_COLORS[k]}" stroke-width="1"/>` +
+          `<text x="${W - R - 4}" y="${y(v) - 4}" text-anchor="end" fill="${HYDRO_COLORS[k]}" font-size="11">${k[0].toUpperCase() + k.slice(1)} ${v} ft</text>`;
+      });
+
+      const step = niceStep(hi - lo, 6), digits = step >= 1 ? 0 : (step >= 0.1 ? 1 : 2);
+      for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+        svg += `<line x1="${L0}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#1e3a5a" stroke-width="0.6"/>` +
+          `<text x="${L0 - 6}" y="${y(v) + 4}" text-anchor="end" fill="#94a3b8" font-size="11">${v.toFixed(digits)}</text>`;
+      }
+      const ticks = Math.max(2, Math.floor(pw / 90)), days = (view.to - view.from) / 86400000;
+      for (let i = 0; i <= ticks; i++) {
+        const t = view.from + (view.to - view.from) * i / ticks, d = new Date(t);
+        const label = days > 2.5 ? d.toLocaleDateString([], { month: 'numeric', day: 'numeric' }) : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        svg += `<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${T + ph}" stroke="#1e3a5a" stroke-width="0.6"/>` +
+          `<text x="${x(t)}" y="${H - 10}" text-anchor="${i === 0 ? 'start' : (i === ticks ? 'end' : 'middle')}" fill="#94a3b8" font-size="11">${label}</text>`;
+      }
+
+      const path = rows => rows.map((d, i) => `${i ? 'L' : 'M'}${x(d.t).toFixed(1)},${y(d[key]).toFixed(1)}`).join('');
+      if (obs.length > 1) svg += `<path d="${path(obs)}L${x(obs[obs.length - 1].t)},${T + ph}L${x(obs[0].t)},${T + ph}Z" fill="#38bdf8" opacity="0.16"/>`;
+      if (obs.length) svg += `<path d="${path(obs)}" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linejoin="round"/>`;
+      if (fc.length) svg += `<path d="${path(fc)}" fill="none" stroke="#c084fc" stroke-width="2.4" stroke-dasharray="6,4" stroke-linejoin="round"/>`;
+
+      const now = Date.now();
+      if (now > view.from && now < view.to) svg += `<line x1="${x(now)}" x2="${x(now)}" y1="${T}" y2="${T + ph}" stroke="#e2f4ff" stroke-width="1" stroke-dasharray="2,3"/><text x="${x(now) + 4}" y="${T + 11}" fill="#e2f4ff" font-size="11">Now</text>`;
+      const dot = (d, color) => `<circle cx="${x(d.t)}" cy="${y(d[key])}" r="4.5" fill="${color}" stroke="#04111f" stroke-width="1.5"/>`;
+      if (obs.length) svg += dot(obs[obs.length - 1], '#38bdf8');
+      if (fc.length) {
+        const crest = fc.reduce((a, b) => b[key] > a[key] ? b : a);
+        const anchor = x(crest.t) > W - 130 ? 'end' : (x(crest.t) < L0 + 90 ? 'start' : 'middle');
+        svg += dot(crest, '#c084fc') + `<text x="${x(crest.t)}" y="${y(crest[key]) - 9}" text-anchor="${anchor}" fill="#e9d5ff" font-size="11" font-weight="700">Fcst max ${crest[key]} ${unit}</text>`;
+      }
+
+      host.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block;background:#04111f;border:1px solid #1e4973;border-radius:6px;touch-action:none;font-family:Arial,sans-serif;">${svg}
+        <rect class="hz" x="0" y="${T}" width="0" height="${ph}" fill="#72e8ff" opacity="0.18"/>
+        <line class="hx" y1="${T}" y2="${T + ph}" stroke="#72e8ff" stroke-width="1" visibility="hidden"/>
+        <circle class="hd" r="5" fill="#fff" stroke="#0284c7" stroke-width="2" visibility="hidden"/></svg>`;
+      return { x, y, L0, pw, W, key, unit, all: [...obs.map(d => ({ ...d, kind: 'Observed' })), ...fc.map(d => ({ ...d, kind: 'Forecast' }))] };
+    }
+
+    // Small preview in the other pane while the pointer is over a gauge
+    let hydroHoverLid = null;
+    async function showOppositePaneHydrograph(stream, targetSide) {
+      const box = document.getElementById(targetSide === 'left' ? 'hydroOverlayLeft' : 'hydroOverlayRight');
+      if (!box || document.getElementById('hydroViewer')) return;
+      hydroHoverLid = stream.lid;
+      box.classList.add('visible');
+      const head = `<div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;font-weight:800;color:#72e8ff;margin-bottom:4px;"><span>${stream.lid}: ${stream.name}</span><span style="color:#ffeb3b;white-space:nowrap;">${stream.hasObs ? `${stream.cur.toFixed(2)} ft` : ''}</span></div>`;
+      box.innerHTML = `${head}<div class="hv-mini" style="color:#94a3b8;font-size:11px;">Loading…</div><div style="font-size:10px;color:#94a3b8;margin-top:3px;">Click for the full interactive hydrograph</div>`;
+      const host = box.querySelector('.hv-mini');
+      try {
+        const data = await loadHydroData(stream.lid);
+        if (hydroHoverLid !== stream.lid) return;
+        const rows = [...data.obs.filter(d => d.t >= Date.now() - 3 * 86400000), ...data.fc];
+        if (!rows.length) { host.textContent = 'NWPS has no hydrograph data for this gauge.'; return; }
+        drawHydro(host, stream, data, { from: rows[0].t, to: rows[rows.length - 1].t, key: 'p' }, Math.max(280, host.clientWidth), 170);
+      } catch (e) {
+        if (hydroHoverLid === stream.lid) host.textContent = `Could not load NWPS data (${e.message}).`;
+      }
+    }
+
+    // Full-screen interactive hydrograph
+    function openHydrograph(stream) {
+      closeHydrograph();
+      hideHydrographs();
+      const wrap = document.createElement('div');
+      wrap.id = 'hydroViewer';
+      wrap.style.cssText = 'position:fixed;inset:0;z-index:3000;background:rgba(2,10,20,0.82);display:flex;align-items:center;justify-content:center;padding:10px;';
+      const btn = (attr, label) => `<button ${attr} style="background:#0b2b47;color:#e2f4ff;border:1px solid #1e4973;border-radius:4px;padding:6px 11px;cursor:pointer;font-size:12px;">${label}</button>`;
+      wrap.innerHTML = `
+        <div style="background:#061626;border:2px solid #72e8ff;border-radius:8px;width:min(1000px,100%);max-height:100%;overflow:auto;padding:12px;color:#e2f4ff;font-family:Arial,sans-serif;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+            <div><div style="font-size:16px;font-weight:800;color:#72e8ff;">${stream.lid}: ${stream.name}</div>
+              <div style="font-size:12px;color:#94a3b8;">Action / Minor / Moderate / Major: ${stream.stagesStr} ft · <a href="https://water.noaa.gov/gauges/${stream.lid.toLowerCase()}" target="_blank" rel="noopener" style="color:#7dd3fc;">Open on water.noaa.gov</a></div></div>
+            ${btn('data-close', '✕ Close')}
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 8px;">
+            ${btn('data-tab="chart"', 'Interactive')}${btn('data-tab="image"', 'Official NWS image')}
+            <span class="hv-tools" style="display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;">
+              ${btn('data-range="1"', '1 day')}${btn('data-range="3"', '3 days')}${btn('data-range="7"', '7 days')}${btn('data-range="0"', 'All')}
+              ${btn('data-key="p"', 'Stage')}${btn('data-key="s"', 'Flow')}${btn('data-stages', 'All flood stages')}
+            </span>
+          </div>
+          <div class="hv-read" style="min-height:20px;font-size:13px;margin-bottom:4px;">Loading…</div>
+          <div class="hv-chart"></div>
+          <div class="hv-hint" style="font-size:11px;color:#94a3b8;margin-top:6px;">Move over the chart to read values. Drag to zoom; double-click to reset. <span style="color:#38bdf8;">━ Observed</span> &nbsp;<span style="color:#c084fc;">╌ NWS forecast</span></div>
+        </div>`;
+      document.body.appendChild(wrap);
+
+      const q = s => wrap.querySelector(s);
+      const host = q('.hv-chart'), read = q('.hv-read');
+      let data = null, geo = null, view = null, range = 0, dragFrom = null, tab = 'chart';
+
+      const extent = () => {
+        const rows = [...data.obs, ...data.fc];
+        return [rows[0].t, rows[rows.length - 1].t];
+      };
+      const setRange = days => {
+        range = days;
+        const [a, b] = extent();
+        // a day range means that much observed history, plus the whole forecast
+        const lastObs = data.obs.length ? data.obs[data.obs.length - 1].t : a;
+        view.from = days ? Math.max(a, lastObs - days * 86400000) : a;
+        view.to = b;
+      };
+      const mark = () => {
+        wrap.querySelectorAll('button[data-tab],button[data-range],button[data-key],button[data-stages]').forEach(b => {
+          const on = b.dataset.tab === tab || (b.dataset.range !== undefined && Number(b.dataset.range) === range) ||
+            (view && b.dataset.key === view.key) || (b.hasAttribute('data-stages') && view?.allStages);
+          b.style.background = on ? '#0369a1' : '#0b2b47';
+        });
+        q('.hv-tools').style.visibility = tab === 'chart' ? 'visible' : 'hidden';
+        q('.hv-hint').style.display = tab === 'chart' ? '' : 'none';
+      };
+      const latest = () => {
+        const last = data.obs.filter(d => d.p !== null).pop();
+        read.innerHTML = last ? `Latest: <b style="color:#ffeb3b;">${last.p} ${data.pUnit}</b>${last.s !== null ? ` · ${last.s} ${data.sUnit}` : ''} at ${hydroTime(last.t)}` : 'No recent observation.';
+      };
+      const render = () => {
+        mark();
+        if (tab === 'image') {
+          read.textContent = 'Official hydrograph from the National Water Prediction Service';
+          host.innerHTML = `<img alt="NWPS hydrograph for ${stream.lid}" src="https://water.noaa.gov/resources/hydrographs/${encodeURIComponent(stream.lid.toLowerCase())}_hg.png" style="display:block;max-width:100%;margin:0 auto;background:#fff;border-radius:6px;">`;
+          host.firstChild.onerror = () => { host.innerHTML = '<div style="padding:30px;text-align:center;color:#94a3b8;">The official image did not load. Try the water.noaa.gov link above.</div>'; };
+          return;
+        }
+        if (!data) return;
+        const W = Math.max(280, host.clientWidth), H = Math.max(240, Math.min(440, window.innerHeight - 230));
+        geo = drawHydro(host, stream, data, view, W, H);
+      };
+
+      const timeAt = e => {
+        const r = host.firstElementChild.getBoundingClientRect();
+        const px = Math.min(geo.L0 + geo.pw, Math.max(geo.L0, (e.clientX - r.left) * geo.W / r.width));
+        return { px, t: view.from + (px - geo.L0) / geo.pw * (view.to - view.from) };
+      };
+      host.addEventListener('pointerdown', e => { if (tab === 'chart' && geo) { dragFrom = timeAt(e); host.setPointerCapture(e.pointerId); } });
+      host.addEventListener('pointermove', e => {
+        if (tab !== 'chart' || !geo) return;
+        const { px, t } = timeAt(e);
+        const d = geo.all.reduce((a, b) => Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a);
+        const line = q('.hx'), dot = q('.hd'), zoom = q('.hz');
+        line.setAttribute('x1', geo.x(d.t)); line.setAttribute('x2', geo.x(d.t)); line.setAttribute('visibility', 'visible');
+        dot.setAttribute('cx', geo.x(d.t)); dot.setAttribute('cy', geo.y(d[geo.key])); dot.setAttribute('visibility', 'visible');
+        if (dragFrom) { zoom.setAttribute('x', Math.min(px, dragFrom.px)); zoom.setAttribute('width', Math.abs(px - dragFrom.px)); }
+        read.innerHTML = `<b style="color:${d.kind === 'Forecast' ? '#c084fc' : '#38bdf8'};">${d.kind}</b> ${hydroTime(d.t)} (${new Date(d.t).toISOString().slice(11, 16)}Z): <b>${d[geo.key]} ${geo.unit}</b>`;
+      });
+      host.addEventListener('pointerup', e => {
+        if (!dragFrom || !geo) return;
+        const end = timeAt(e);
+        const [a, b] = [Math.min(dragFrom.t, end.t), Math.max(dragFrom.t, end.t)];
+        const wide = Math.abs(end.px - dragFrom.px) > 12 && b - a >= 3600000;
+        dragFrom = null;
+        if (wide) { view.from = a; view.to = b; range = -1; render(); }
+        else q('.hz')?.setAttribute('width', 0);
+      });
+      host.addEventListener('dblclick', () => { if (data && tab === 'chart') { setRange(0); render(); } });
+      host.addEventListener('pointerleave', () => {
+        if (tab !== 'chart' || !data || dragFrom) return;
+        q('.hx')?.setAttribute('visibility', 'hidden'); q('.hd')?.setAttribute('visibility', 'hidden'); latest();
+      });
+
+      wrap.addEventListener('click', e => {
+        if (e.target === wrap || e.target.closest('[data-close]')) return closeHydrograph();
+        const b = e.target.closest('button');
+        if (!b) return;
+        if (b.dataset.tab) { tab = b.dataset.tab; render(); if (tab === 'chart') { data ? latest() : (read.textContent = 'No chart data.'); } return; }
+        if (!data || !view) return;
+        if (b.dataset.range !== undefined) setRange(Number(b.dataset.range));
+        if (b.dataset.key) view.key = b.dataset.key;
+        if (b.hasAttribute('data-stages')) view.allStages = !view.allStages;
+        render();
+      });
+      const onKey = e => { if (e.key === 'Escape') closeHydrograph(); };
+      const onResize = () => render();
+      document.addEventListener('keydown', onKey);
+      window.addEventListener('resize', onResize);
+      wrap.hvaCleanup = () => { document.removeEventListener('keydown', onKey); window.removeEventListener('resize', onResize); };
+      mark();
+
+      loadHydroData(stream.lid).then(d => {
+        if (!wrap.isConnected) return;
+        if (!d.obs.length && !d.fc.length) throw new Error('no data for this gauge');
+        data = d;
+        view = { key: 'p', allStages: false };
+        setRange(d.obs.length ? 3 : 0);
+        if (!d.obs.concat(d.fc).some(r => r.s !== null)) q('[data-key="s"]').style.display = 'none';
+        if (tab === 'chart') { latest(); render(); }
+      }).catch(e => { if (wrap.isConnected && tab === 'chart') read.textContent = `Could not load the chart data (${e.message}). Try the official image.`; });
+    }
+
+    function closeHydrograph() {
+      const el = document.getElementById('hydroViewer');
+      if (el) { el.hvaCleanup?.(); el.remove(); }
+    }
+    window.hvaHydro = lid => { const s = STATE.streams.find(x => x.lid === lid); if (s) openHydrograph(s); };
+
     function hideHydrographs() {
+      hydroHoverLid = null;
       document.getElementById('hydroOverlayLeft').classList.remove('visible');
       document.getElementById('hydroOverlayRight').classList.remove('visible');
     }
