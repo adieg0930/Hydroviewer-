@@ -6091,14 +6091,14 @@
       recomputeAllFfmpBasinsAndRender();
     }
 
-    // DCP rain straight from NOAA HADS: one request covers the selected office. Throws if it cannot be read.
+    // DCP rain from NOAA HADS through our Cloudflare relay: one request covers the selected office. Throws if it cannot be read.
     let hadsBlockedUntil = 0;
     async function loadHadsDcp(cwa, states, box, startMs, endMs, interval) {
       if (Date.now() < hadsBlockedUntil) throw new Error('HADS unavailable');
       let reports;
       try {
         reports = await obsCached(`hads|${cwa}`, 570000, async () => {
-          const url = `https://hads.ncep.noaa.gov/nexhads2/servlet/DecodedData?sinceday=-2&hsa=${encodeURIComponent(cwa)}&state=nil&nesdis_ids=nil&of=1`;
+          const url = `https://hads-relay.adieg0930.workers.dev/?wfo=${encodeURIComponent(cwa)}`;
           const resp = await fetchWithTimeout(url, {}, 30000);
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const found = new Map();
