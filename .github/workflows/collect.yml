@@ -23,7 +23,7 @@ jobs:
       - name: Download gauge data
         run: python3 collect.py
         env:
-          CWAS: "PAH,MTR"
+          CWAS: "PAH,MTR,LOX"
       - name: Add the program
         run: cp index.html site/
       - uses: actions/upload-pages-artifact@v3
