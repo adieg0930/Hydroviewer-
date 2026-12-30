@@ -146,7 +146,7 @@ def parse_hads_decoded(text, wanted):
 
 def collect_dcp_hads(cwa, sites):
     """One request returns every DCP of an office."""
-    q = {"sinceday": -2, "hsa": cwa, "state": "nil", "nesdis_ids": "nil", "of": 1}
+    q = {"sinceday": 1, "hsa": cwa, "state": "nil", "nesdis_ids": "nil", "of": 1}
     reports = parse_hads_decoded(get(f"{HADS}?{urllib.parse.urlencode(q)}"), {s["id"] for s in sites})
     if not reports:
         raise RuntimeError("no rain readings in the HADS reply")
