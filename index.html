@@ -6038,6 +6038,52 @@
       return { rows, loaded, failed: 0, reason: '', nSites: sites.length };
     }
 
+    // The NWPS gauge list has no Action/Minor/Moderate/Major values; each gauge's own record does
+    const FLOOD_KEY = 'hva_flood_stages';
+    const FLOOD_STAGES = (() => { try { return JSON.parse(readStored(FLOOD_KEY) || '{}'); } catch (e) { return {}; } })();
+
+    function applyFloodStages(s) {
+      const f = FLOOD_STAGES[s.lid];
+      if (!f) return;
+      const [ac, mi, mo, ma] = f.v;
+      Object.assign(s, { action: ac, minor: mi, moderate: mo, major: ma, stagesStr: `${ac ?? '—'}/${mi ?? '—'}/${mo ?? '—'}/${ma ?? '—'}` });
+      const ref = ac ?? mi;
+      s.dep = s.hasObs && ref !== null ? +(s.cur - ref).toFixed(2) : -999;
+      if (s.hasObs && ['normal', 'no_flooding', 'not_defined'].includes(s.cat)) {
+        if (ma !== null && s.cur >= ma) s.cat = 'major';
+        else if (mo !== null && s.cur >= mo) s.cat = 'moderate';
+        else if (mi !== null && s.cur >= mi) s.cat = 'minor';
+        else if (ac !== null && s.cur >= ac) s.cat = 'action';
+      }
+    }
+
+    // Shows saved values at once, then downloads any that are missing (kept 7 days)
+    async function loadFloodStages(streams) {
+      streams.forEach(s => { s.dep = -999; applyFloodStages(s); });
+      const missing = streams.filter(s => !(Date.now() - FLOOD_STAGES[s.lid]?.at < 7 * 86400000));
+      if (!missing.length) return;
+      const job = STATE.jobCounter;
+      for (let i = 0; i < missing.length; i += 6) {
+        await Promise.all(missing.slice(i, i + 6).map(async s => {
+          try {
+            const resp = await fetchWithTimeout(`https://api.water.noaa.gov/nwps/v1/gauges/${encodeURIComponent(s.lid)}`, {}, 20000);
+            if (!resp.ok) return;
+            const cats = (await resp.json()).flood?.categories || {};
+            const v = ['action', 'minor', 'moderate', 'major'].map(k => {
+              const n = cats[k]?.stage;
+              return Number.isFinite(n) && n > -900 ? n : null; // -9999 means none set
+            });
+            FLOOD_STAGES[s.lid] = { at: Date.now(), v };
+          } catch (e) {}
+        }));
+        if (job !== STATE.jobCounter) break;
+      }
+      writeStored(FLOOD_KEY, JSON.stringify(FLOOD_STAGES));
+      if (job !== STATE.jobCounter) return;
+      STATE.streams.forEach(applyFloodStages);
+      recomputeAllFfmpBasinsAndRender();
+    }
+
     async function fetchLiveGaugesRiversAndWarnings(startMs, endMs, hours) {
       setDiag('diagObs', 'Gauges/NWPS: Syncing...', 'busy');
       const gaugesMap = new Map();
@@ -6077,10 +6123,9 @@
       const shared = useNws ? null : await loadShared(STATE.activeCwa);
       const sharedNow = sharedPart(shared, 'currents'), sharedAsos = sharedPart(shared, 'asos'), sharedDcp = sharedPart(shared, 'dcp');
 
-      const [iemResp, usgsRain, usgsSites, rawGauges, wwaResp] = await Promise.all([
+      const [iemResp, usgsRain, rawGauges, wwaResp] = await Promise.all([
         useNws ? Promise.resolve({ json: null }) : sharedNow ? Promise.resolve({ json: sharedNow.data }) : loadIemCurrents(iemUrl),
         guard('USGS rain', obsCached(`rain|${usgsKeyBase}|${STATE.interval}`, 900000, () => loadUsgsRain(bboxStr, startMs, endMs))),
-        guard('USGS stage', obsCached(`stage|${usgsKeyBase}`, 900000, () => loadUsgsStreams(bboxStr))),
         fetchNwps(),
         fetchWithTimeout(wwaUrl,  {}, 9000).catch(() => null)
       ]);
@@ -6213,37 +6258,8 @@
         });
       }
 
-      // 3b. USGS NWIS Instantaneous Stage (00065) / Discharge (00060) Fallback & Supplement
-      const seenLids = new Set(parsedStreams.map(s => s.lid.toUpperCase()));
-      const usgsBySite = new Map(usgsSites.filter(u =>
-        u.lon >= CWA_BBOX.xmin - padLon && u.lon <= CWA_BBOX.xmax + padLon && u.lat >= CWA_BBOX.ymin - padLat && u.lat <= CWA_BBOX.ymax + padLat
-      ).map(u => [u.siteCode, u]));
-
-      for (const [code, u] of usgsBySite.entries()) {
-        if (!Number.isFinite(u.lat) || !Number.isFinite(u.lon)) continue;
-        if (seenLids.has(code.toUpperCase())) continue;
-        const curVal = u.stage != null ? u.stage : u.flow;
-        if (!Number.isFinite(curVal)) continue;
-        const isFlowOnly = u.stage == null && u.flow != null;
-        const isPool = /Lock|Dam|Pool|Lake|Barkley|Kentucky/i.test(u.name) || curVal > 250;
-
-        parsedStreams.push({
-          lid: code,
-          name: isFlowOnly ? `${u.name} (Flow cfs)` : u.name,
-          county: 'USGS NWIS',
-          lat: u.lat,
-          lon: u.lon,
-          cur: +curVal.toFixed(isFlowOnly ? 0 : 2),
-          hasObs: true,
-          action: null, minor: null, moderate: null, major: null,
-          stagesStr: isFlowOnly ? 'CFS' : '—/—/—/—',
-          dep: isFlowOnly ? -999 : -5.0,
-          cat: 'no_flooding',
-          type: isPool ? 'HP' : 'HG'
-        });
-      }
-
       STATE.streams = parsedStreams;
+      loadFloodStages(parsedStreams);
 
       // 4. Parse Live NWS Active Warnings, Watches & Advisories
       const wwaJson = await safeJson(wwaResp);
@@ -7351,7 +7367,7 @@
               fillColor: col,
               fillOpacity: 0.95
             });
-            mk.bindPopup(`<b>${s.lid}: ${s.name}</b><br>Status: <b style="color:${col};">${s.cat.toUpperCase()}</b><br>County: ${s.county}<br>Current Stage: <b>${s.cur.toFixed(2)} ft</b><br>Ac/Mi/Mo/Ma: ${s.stagesStr}<br>Departure: ${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)} ft`);
+            mk.bindPopup(`<b>${s.lid}: ${s.name}</b><br>Status: <b style="color:${col};">${s.cat.toUpperCase()}</b><br>County: ${s.county}<br>Current Stage: <b>${s.cur.toFixed(2)} ft</b><br>Ac/Mi/Mo/Ma: ${s.stagesStr}<br>Departure: ${s.dep <= -999 ? '—' : `${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)} ft`}`);
             mk.on('mouseover', () => showOppositePaneHydrograph(s, side === 'left' ? 'right' : 'left'));
             mk.on('mouseout',  () => hideHydrographs());
             mk.addTo(rGrp);
@@ -7502,7 +7518,7 @@
             <td>${s.county}</td>
             <td>${s.stagesStr}</td>
             <td style="font-weight:800;color:#e0f2fe;">${s.cur.toFixed(2)}</td>
-            <td style="font-weight:800;color:${depCol};">${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)}</td>
+            <td style="font-weight:800;color:${depCol};">${s.dep <= -999 ? '—' : `${s.dep >= 0 ? '+' : ''}${s.dep.toFixed(2)}`}</td>
           </tr>
         `;
       }).join('');
