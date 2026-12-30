@@ -2,7 +2,7 @@
 """Collect airport (ASOS) and DCP rain data for HydroViewer, one JSON file per NWS office.
 DCP readings come from NOAA HADS (IEM if HADS fails); airport data and station locations come from IEM.
 Runs on GitHub Actions. Standard library only."""
-import csv, io, json, os, sys, time, urllib.parse, urllib.request
+import csv, io, json, os, re, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 CWAS = os.environ.get("CWAS", "PAH,MTR").replace(" ", "").upper().split(",")
@@ -55,14 +55,21 @@ def in_geometry(x, y, geom):
     return any(in_ring(x, y, p[0]) and not any(in_ring(x, y, h) for h in p[1:]) for p in polys)
 
 
+def office_states(cwa):
+    """States of an office, read from the office list in index.html."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"), encoding="utf-8") as fh:
+        found = re.search(r"cwa:\s*'%s'[^}]*?st:\s*'([A-Z,]+)'" % re.escape(cwa), fh.read())
+    if not found:
+        raise RuntimeError(f"no state list for {cwa}")
+    return found.group(1).split(",")
+
+
 def cwa_info(cwa):
     where = urllib.parse.quote(f"CWA='{cwa}'")
     shapes = get_json(f"{NOAA}/1/query?where={where}&outFields=CWA&outSR=4326&f=geojson")["features"]
-    counties = get_json(f"{NOAA}/3/query?where={where}&outFields=STATE&returnGeometry=false&f=json")["features"]
-    states = sorted({c["attributes"]["STATE"] for c in counties if c["attributes"].get("STATE")})
-    if not shapes or not states:
-        raise RuntimeError(f"no boundary or states for {cwa}")
-    return [s["geometry"] for s in shapes], states
+    if not shapes:
+        raise RuntimeError(f"no boundary for {cwa}")
+    return [s["geometry"] for s in shapes], office_states(cwa)
 
 
 def stations(states, kind, shapes, extra=""):
