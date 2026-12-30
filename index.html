@@ -3795,6 +3795,8 @@
       }
 
       return {
+        // With no accumulation the radar sends a header only: that scan means zero, not missing
+        empty: prodCode === 170 && u8.length < 400,
         prodName,
         prodCode,
         s3Key,
@@ -5763,7 +5765,8 @@
         if (!resp.ok) return null;
         const buf = new Uint8Array(await resp.arrayBuffer());
         const dec = decodeLevel3Packet(buf, item.prod, item.key);
-        if (!dec.numBins) return null;
+        if (!dec.numBins && !dec.empty) return null;
+        if (dec.empty) return dec; // not cached, so the current-radar mosaic never picks it up
         dec.byteLen = buf.byteLength;
         dec.radarId = rKey;
         if (S3_SCAN_CACHE.size > 260) S3_SCAN_CACHE.delete(S3_SCAN_CACHE.keys().next().value);
