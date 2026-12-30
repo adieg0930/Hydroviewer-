@@ -2208,6 +2208,13 @@
       if (!el) return;
       el.textContent = text;
       el.className = 'diag-chip ' + (status || '');
+      if (id === 'diagObs') {
+        // short label so the top bar stays on its rows; everything else shows on hover
+        const parts = String(text).split(' • ');
+        el.textContent = parts[0] + (status === 'warn' ? ' ⚠' : '');
+        el.title = parts.join('\n').replace('UNAVAILABLE: ', 'UNAVAILABLE:\n').replace(/, /g, '\n');
+        el.style.cursor = 'help';
+      }
     }
 
     let toastTimer = null;
