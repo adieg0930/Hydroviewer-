@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Collect airport (ASOS) and DCP rain data from IEM for HydroViewer, one JSON file per NWS office.
+"""Collect airport (ASOS) and DCP rain data for HydroViewer, one JSON file per NWS office.
+DCP readings come from NOAA HADS (IEM if HADS fails); airport data and station locations come from IEM.
 Runs on GitHub Actions. Standard library only."""
 import csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 CWAS = os.environ.get("CWAS", "PAH,MTR").replace(" ", "").upper().split(",")
 IEM = "https://mesonet.agron.iastate.edu"
+HADS = "https://hads.ncep.noaa.gov/nexhads2/servlet/DecodedData"
 NOAA = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/MapServer"
 OUT = "site/data"
 LOOKBACK_HOURS = 27
@@ -124,6 +126,33 @@ def collect_dcp(sites):
     return {"sites": sites, "reports": reports}
 
 
+def parse_hads_decoded(text, wanted):
+    """HADS pipe rows: nesdis|site|element|YYYY-MM-DD HH:MM|value|. Keeps PC, the running rain total."""
+    oldest = now_ms() - LOOKBACK_HOURS * 3600000
+    found = {}
+    for line in text.splitlines():
+        f = [x.strip() for x in line.split("|")]
+        if len(f) < 5 or f[1] not in wanted or f[2] != "PC":
+            continue
+        try:
+            t = int(datetime.strptime(f[3], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp() * 1000)
+            value = float(f[4])
+        except ValueError:
+            continue
+        if value >= 0 and t >= oldest:
+            found.setdefault(f[1], {})[t] = value
+    return {sid: {"PCIRGZZ": [[t, v] for t, v in sorted(rows.items())]} for sid, rows in found.items()}
+
+
+def collect_dcp_hads(cwa, sites):
+    """One request returns every DCP of an office."""
+    q = {"sinceday": -2, "hsa": cwa, "state": "nil", "nesdis_ids": "nil", "of": 1}
+    reports = parse_hads_decoded(get(f"{HADS}?{urllib.parse.urlencode(q)}"), {s["id"] for s in sites})
+    if not reports:
+        raise RuntimeError("no rain readings in the HADS reply")
+    return {"source": "HADS", "sites": [s for s in sites if s["id"] in reports], "reports": reports}
+
+
 def previous(cwa):
     """The file published by the last run, so one failed download does not blank the data."""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -139,6 +168,21 @@ def previous(cwa):
         return {}
 
 
+def dcp(cwa, states, shapes, old):
+    try:
+        sites = stations(states, "DCP", shapes)
+    except Exception as exc:
+        if not old.get("sites"):
+            raise
+        print(f"::warning::{cwa} station list: {exc}; using the last one")
+        sites = old["sites"]
+    try:
+        return collect_dcp_hads(cwa, sites)
+    except Exception as exc:
+        print(f"::warning::{cwa} HADS: {exc}; trying IEM")
+        return {"source": "IEM", **collect_dcp(sites)}
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     good = 0
@@ -152,7 +196,7 @@ def main():
         parts = {
             "currents": lambda: collect_currents(cwa),
             "asos": lambda: collect_asos(stations(states, "ASOS", shapes)),
-            "dcp": lambda: collect_dcp(stations(states, "DCP", shapes, "&has_attribute=HAS_PHOUR")),
+            "dcp": lambda: dcp(cwa, states, shapes, old.get("dcp", {})),
         }
         for part, job in parts.items():
             try:
@@ -161,7 +205,7 @@ def main():
                 started = now_ms()
                 result[part] = {"at": started, **job()}
                 good += 1
-                extra = f", {len(result[part]['reports'])}/{len(result[part]['sites'])} sites reporting" if part == "dcp" else ""
+                extra = f" from {result[part]['source']}, {len(result[part]['reports'])} sites reporting" if part == "dcp" else ""
                 print(f"{cwa} {part}: OK{extra}")
             except Exception as exc:
                 print(f"::warning::{cwa} {part}: {exc}")
