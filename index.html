@@ -830,6 +830,13 @@
           <button id="btnHuc10" class="hva-btn" style="padding:1px 5px;font-size:9.5px;">HUC-10</button>
         </div>
       </div>
+      <div class="layer-item" style="justify-content:flex-start;gap:3px;padding-top:2px;border-top:1px solid #163a5c;flex-wrap:wrap;">
+        <input type="checkbox" class="chk-layer" data-pane="left" data-layer="flash" />
+        <input type="checkbox" class="chk-layer" data-pane="right" data-layer="flash" />
+        <span title="NOAA MRMS FLASH maximum unit streamflow (cfs per square mile)">FLASH Unit Q</span>
+        <select id="selFlashLeft" title="Left map model" style="background:#061a2e;color:#72e8ff;border:1px solid #38bdf8;border-radius:3px;font-size:9.5px;padding:0 1px;"><option value="CREST">L: CREST</option><option value="SAC">L: SAC-SMA</option><option value="HP">L: Hydrophobic</option></select>
+        <select id="selFlashRight" title="Right map model" style="background:#061a2e;color:#72e8ff;border:1px solid #38bdf8;border-radius:3px;font-size:9.5px;padding:0 1px;"><option value="CREST">R: CREST</option><option value="SAC">R: SAC-SMA</option><option value="HP">R: Hydrophobic</option></select>
+      </div>
       <div class="layer-item" style="justify-content:flex-start;gap:3px;padding-top:2px;border-top:1px solid #163a5c;">
         <input type="checkbox" class="chk-layer" data-pane="left" data-layer="cursorReadout" checked />
         <input type="checkbox" class="chk-layer" data-pane="right" data-layer="cursorReadout" checked />
@@ -1349,7 +1356,7 @@
       rightView: 'map',
       layers: {
         left:  { precipObs: true,  qpeImage: true,  basins: false, rivers: false, hydroWarn: true,  convWarn: true,  liveNexrad: false, radars: true,  cwaBound: true, cursorReadout: true },
-        right: { precipObs: false, qpeImage: false, basins: true,  rivers: false, hydroWarn: true,  convWarn: false, liveNexrad: false, radars: false, cwaBound: true, cursorReadout: true }
+        right: { precipObs: false, qpeImage: false, basins: true,  rivers: false, hydroWarn: true,  convWarn: false, liveNexrad: false, radars: false, cwaBound: true, cursorReadout: true, flash: false }
       },
       cwaGeoJson: FALLBACK_PAH_CWA_GEOJSON,
       countiesGeoJson: null,
@@ -2536,7 +2543,7 @@
           const ratioPct = ffgVal > 0 ? Math.round((qpeVal / ffgVal) * 100) : 'n/a';
           const brHit = AWIPS_OHA_PALETTE.find(b => qpeVal >= b.min);
           const brTxt = qpeVal < 0.01 ? 'dry' : (brHit ? (brHit.min >= 8 ? '8.00"+' : `${brHit.min.toFixed(2)}–${brHit.max.toFixed(2)}"`) : '');
-          coordBox.textContent = `${lat.toFixed(3)}, ${lon.toFixed(3)} • ${activeSrc}: ${qpeVal.toFixed(2)}" [${brTxt}] (${ratioPct}% FFG)`;
+          coordBox.textContent = `${lat.toFixed(3)}, ${lon.toFixed(3)} • ${activeSrc}: ${qpeVal.toFixed(2)}" [${brTxt}] (${ratioPct}% FFG)${flashReadout(side, lat, lon)}`;
         });
       });
 
@@ -6716,7 +6723,142 @@
     // =========================================================================
     // RENDER AWIPS OHA HI-DPI BILINEAR RASTER OVERLAY & DYNAMIC VECTOR LAYERS
     // =========================================================================
+    // MRMS FLASH maximum unit streamflow (NOAA files are m3/s/km2, shown here as cfs/mi2)
+    const FLASH_CFS = 91.47;
+    const FLASH_PRODUCTS = {
+      CREST: ['FLASH_CREST_MAXUNITSTREAMFLOW_00.00', 'CREST'],
+      SAC:   ['FLASH_SAC_MAXUNITSTREAMFLOW_00.00', 'SAC-SMA'],
+      HP:    ['FLASH_HP_MAXUNITSTREAMFLOW_00.00', 'Hydrophobic']
+    };
+    const FLASH_STEPS = [
+      [2000, [255, 255, 255]], [1000, [217, 70, 239]], [600, [153, 27, 27]], [400, [220, 38, 38]],
+      [200, [249, 115, 22]], [100, [250, 204, 21]], [50, [34, 197, 94]], [20, [6, 182, 212]]
+    ];
+    const FLASH = { data: {}, pane: { left: {}, right: {} } };
+    const flashModel = side => document.getElementById(side === 'left' ? 'selFlashLeft' : 'selFlashRight').value;
+
+    function flashTargetTime() {
+      return (STATE.archiveMode && Date.parse(STATE.archiveIso)) || Date.now();
+    }
+
+    // Reads one model and keeps only the current office area at full ~1 km detail
+    async function loadFlash(model) {
+      const box = [GRID_BBOX.xmin, GRID_BBOX.ymin, GRID_BBOX.xmax, GRID_BBOX.ymax].join(',');
+      const archive = STATE.archiveMode ? STATE.archiveIso : '';
+      const key = `${model}|${box}|${archive}`;
+      const have = FLASH.data[model];
+      if (have && have.key === key && (have.loading || Date.now() - have.at < 240000)) return;
+      const d = FLASH.data[model] = { key, loading: true, at: Date.now(), grid: have && have.key === key ? have.grid : null, time: have && have.key === key ? have.time : null };
+      try {
+        if (!MRMS_CLIENT.worker) throw new Error('This browser cannot unpack MRMS files');
+        const target = flashTargetTime();
+        const raw = await MRMS_CLIENT.fetchAndDecode(FLASH_PRODUCTS[model][0], target);
+        const m = raw.key.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/);
+        const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        if (target - t > 60 * 60000) throw new Error('file is more than an hour old');
+        const xmin = GRID_BBOX.xmin, xmax = GRID_BBOX.xmax, ymin = GRID_BBOX.ymin, ymax = GRID_BBOX.ymax;
+        const w = Math.round((xmax - xmin) / 0.01), h = Math.round((ymax - ymin) / 0.01);
+        const vals = new Float32Array(w * h);
+        let covered = 0;
+        for (let y = 0; y < h; y++) {
+          const lat = ymax - (y + 0.5) * (ymax - ymin) / h;
+          for (let x = 0; x < w; x++) {
+            const v = MRMS_CLIENT.sampleMm(raw, lat, xmin + (x + 0.5) * (xmax - xmin) / w);
+            if (v === null) continue;
+            covered++;
+            vals[y * w + x] = v * FLASH_CFS;
+          }
+        }
+        if (!covered) throw new Error('outside FLASH CONUS coverage');
+        d.grid = { vals, w, h, xmin, xmax, ymin, ymax };
+        d.time = t;
+        d.url = null;
+        d.error = '';
+      } catch (e) {
+        console.warn(`FLASH ${model}:`, e.message);
+        d.grid = null;
+        d.error = e.message;
+      }
+      d.loading = false;
+      renderFlash();
+    }
+
+    // Picture of the grid, with rows spaced the way the web map spaces latitude
+    function flashImage(d) {
+      if (d.url) return d.url;
+      const { vals, w, h, ymin, ymax } = d.grid;
+      const merc = lat => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+      const top = merc(ymax), bot = merc(ymin);
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d'), img = ctx.createImageData(w, h);
+      for (let y = 0; y < h; y++) {
+        const my = top - (y + 0.5) / h * (top - bot);
+        const lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
+        const src = Math.min(h - 1, Math.max(0, Math.floor((ymax - lat) / (ymax - ymin) * h)));
+        for (let x = 0; x < w; x++) {
+          const v = vals[src * w + x];
+          if (v < 20) continue;
+          const c = FLASH_STEPS.find(st => v >= st[0])[1];
+          const o = (y * w + x) * 4;
+          img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      d.max = vals.reduce((a, v) => v > a ? v : a, 0);
+      return (d.url = canvas.toDataURL('image/png'));
+    }
+
+    function flashStatus(d) {
+      if (!d || (d.loading && !d.grid)) return 'loading...';
+      if (!d.grid) return `NO DATA (${d.error})`;
+      return `valid ${new Date(d.time).toISOString().slice(11, 16)}Z • max ${Math.round(d.max || 0)}`;
+    }
+
+    function renderFlash() {
+      ['left', 'right'].forEach(side => {
+        const m = PANE[side] && PANE[side].map;
+        if (!m) return;
+        const p = FLASH.pane[side];
+        const on = STATE.layers[side].flash;
+        const model = flashModel(side);
+        const d = on ? FLASH.data[model] : null;
+        const url = d && d.grid ? flashImage(d) : null;
+        if (p.url !== url) {
+          if (p.layer) m.removeLayer(p.layer);
+          p.layer = url ? L.imageOverlay(url, [[d.grid.ymin, d.grid.xmin], [d.grid.ymax, d.grid.xmax]], { opacity: 0.85, interactive: false, zIndex: 215 }).addTo(m) : null;
+          p.url = url;
+        }
+        if (!p.legend) {
+          p.legend = document.createElement('div');
+          p.legend.style.cssText = 'position:absolute;right:6px;bottom:22px;z-index:800;background:rgba(6,26,46,0.92);color:#e0f2fe;border:1px solid #38bdf8;border-radius:4px;padding:3px 6px;font:700 9.5px Consolas,monospace;pointer-events:none;';
+          m.getContainer().appendChild(p.legend);
+        }
+        p.legend.style.display = on ? 'block' : 'none';
+        if (on) {
+          const chips = [...FLASH_STEPS].reverse().map(([v, c]) => `<span style="display:inline-block;text-align:center;min-width:26px;background:rgb(${c});color:${v >= 400 && v < 2000 ? '#fff' : '#000'};padding:0 2px;">${v}</span>`).join('');
+          p.legend.innerHTML = `<div>FLASH ${FLASH_PRODUCTS[model][1]} max unit Q (cfs/mi²)</div><div>${chips}</div><div>${flashStatus(d)}</div>`;
+        }
+      });
+    }
+
+    // Loads whatever the two maps are showing, then draws it
+    function refreshFlash() {
+      ['left', 'right'].forEach(side => { if (STATE.layers[side].flash) loadFlash(flashModel(side)); });
+      renderFlash();
+    }
+
+    function flashReadout(side, lat, lon) {
+      const d = STATE.layers[side].flash && FLASH.data[flashModel(side)];
+      if (!d || !d.grid) return '';
+      const g = d.grid;
+      const x = Math.floor((lon - g.xmin) / (g.xmax - g.xmin) * g.w), y = Math.floor((g.ymax - lat) / (g.ymax - g.ymin) * g.h);
+      if (x < 0 || y < 0 || x >= g.w || y >= g.h) return '';
+      return ` • FLASH ${flashModel(side)}: ${Math.round(g.vals[y * g.w + x])} cfs/mi²`;
+    }
+
     function renderQpeCanvasOverlay() {
+      refreshFlash();
       const activeSrc = STATE.basinSource === 'TopPerf' ? STATE.topPerformer : STATE.basinSource;
       const rawMode = Boolean(STATE.unblendedRawQpe);
       let rawGrid = STATE.grids[activeSrc] || STATE.grids.WorstCase;
@@ -8323,6 +8465,8 @@
         if (STATE.archiveMode) runFullHydroPipeline();
       });
 
+      ['selFlashLeft', 'selFlashRight'].forEach(id => document.getElementById(id).addEventListener('change', refreshFlash));
+
       // Dual Map Layer Checkboxes
       document.querySelectorAll('.chk-layer').forEach(chk => {
         chk.addEventListener('change', () => {
@@ -8335,6 +8479,7 @@
               if (box) box.style.display = STATE.layers[s].cursorReadout ? 'block' : 'none';
             });
           }
+          else if (l === 'flash') refreshFlash();
           else if (l === 'qpeImage' || l === 'liveNexrad') renderQpeCanvasOverlay();
           else if (l === 'cwaBound' || l === 'radars') renderStaticBoundaries();
           else renderDynamicVectorLayers();
@@ -8585,7 +8730,8 @@
             <li><b>Legacy:</b> NEXRAD Level-III <code>DHR</code> (#32) hybrid-scan reflectivity converted via <code>Z = 300 R^1.4</code>. Useful for cross-checking dual-pol dropouts, though more prone to hail and bright-band high bias.</li>
             <li><b>HPE (High-Res Precip Estimator):</b> Inverse-range and beam-height weighted multi-radar mosaic across enabled WSR-88D RDAs to reduce single-radar range/overshooting seams.</li>
             <li><b>BIASHPE:</b> Gauge-adjusted HPE scaled by the live Mean-Field Bias (<code>MFB</code>) factor against QC'd rain gauges. The header surfaces <code>#G-R</code> (paired gauge-radar count) beside MFB so forecasters can judge sample support.</li>
-            <li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor radar-only QPE, read from NOAA's public files. Uses the matching 15-minute, hourly or since-12Z product (30 min is two 15-minute files). If it cannot be loaded, MRMS shows no data and is left out of the blends.</li>
+            <li><b>FLASH Unit Q:</b> NOAA MRMS FLASH maximum unit streamflow from the CREST, SAC-SMA and Hydrophobic models, in cfs per square mile (CONUS only). It is the peak modeled value from just before the valid time into the next several hours, and does not follow the 15MIN to 24HR buttons.</li>
+<li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor radar-only QPE, read from NOAA's public files. Uses the matching 15-minute, hourly or since-12Z product (30 min is two 15-minute files). If it cannot be loaded, MRMS shows no data and is left out of the blends.</li>
           </ul>
 
           <h4 style="color:#72e8ff;margin:10px 0 4px;">2. Blend &amp; Selection Methods</h4>
