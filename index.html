@@ -896,6 +896,7 @@
         <button class="hva-btn" data-src="HPE" title="High-Res Precip Estimator: Inverse-Range Weighted Tri-Radar DPR Mosaic">HPE</button>
         <button class="hva-btn" data-src="BIASHPE" title="Local Rain-Gauge Mean-Field Bias Adjusted HPE">BIASHPE</button>
         <button class="hva-btn" data-src="MRMS" title="NOAA Multi-Radar Multi-Sensor QPE">MRMS</button>
+        <button class="hva-btn" data-src="MultiSensor" id="btnMultiSensor" disabled title="MRMS Multi-Sensor: not loaded yet">MultiSensor</button>
         <button class="hva-btn" data-src="TopPerf" title="Auto-selects lowest Mean Absolute Error source vs live gauges">TopPerf</button>
         <button class="hva-btn active" data-src="WorstCase" title="Maximum QPE per HUC watershed across all 5 FFMP sources">WorstCase</button>
         <button class="hva-btn" data-src="BestCase" title="Minimum QPE per HUC watershed across all 5 FFMP sources">BestCase</button>
@@ -1405,6 +1406,7 @@
         HPE:        new Float32Array(GRID_W * GRID_H),
         BIASHPE:    new Float32Array(GRID_W * GRID_H),
         MRMS:       new Float32Array(GRID_W * GRID_H),
+        MultiSensor: new Float32Array(GRID_W * GRID_H),
         TopPerf:    new Float32Array(GRID_W * GRID_H),
         WorstCase:  new Float32Array(GRID_W * GRID_H),
         BestCase:   new Float32Array(GRID_W * GRID_H),
@@ -2264,6 +2266,7 @@
     }
 
     function getRatioStyle(ratio) {
+      if (!Number.isFinite(ratio)) return { hex: '#64748b', text: '#fff', lbl: 'No FFG' };
       for (let i = 0; i < FFMP_RATIO_STEPS.length; i++) {
         if (ratio >= FFMP_RATIO_STEPS[i].min) return FFMP_RATIO_STEPS[i];
       }
@@ -2271,6 +2274,7 @@
     }
 
     function getDiffStyle(diff) {
+      if (!Number.isFinite(diff)) return { hex: '#64748b', text: '#fff', lbl: 'No FFG' };
       if (diff >= 1.50)  return { hex: '#ffffff', text: '#000', lbl: '+1.50"' };
       if (diff >= 0.50)  return { hex: '#ec4899', text: '#fff', lbl: '+0.50"' };
       if (diff >= 0.00)  return { hex: '#dc2626', text: '#fff', lbl: '0.00"' };
@@ -2282,6 +2286,7 @@
     }
 
     function getFfgStyle(ffg) {
+      if (!Number.isFinite(ffg)) return { hex: '#64748b', text: '#fff', lbl: 'No FFG' };
       if (ffg <= 1.00) return { hex: '#dc2626', text: '#fff', lbl: '<=1.0"' };
       if (ffg <= 1.50) return { hex: '#f97316', text: '#000', lbl: '1.5"' };
       if (ffg <= 2.00) return { hex: '#facc15', text: '#000', lbl: '2.0"' };
@@ -2436,8 +2441,8 @@
           const activeSrc = STATE.basinSource === 'TopPerf' ? STATE.topPerformer : STATE.basinSource;
           const dispGrid = STATE.grids._displayGrid || STATE.grids[activeSrc] || STATE.grids.WorstCase;
           const qpeVal = sampleGridAtLatLon(dispGrid, lat, lon);
-          const ffgVal = sampleGridAtLatLon(STATE.grids.FFG, lat, lon) || 2.15;
-          const ratioPct = ffgVal > 0 ? Math.round((qpeVal / ffgVal) * 100) : 0;
+          const ffgVal = sampleGridAtLatLon(STATE.grids.FFG, lat, lon) || NaN;
+          const ratioPct = ffgVal > 0 ? Math.round((qpeVal / ffgVal) * 100) : 'n/a';
           const brHit = AWIPS_OHA_PALETTE.find(b => qpeVal >= b.min);
           const brTxt = qpeVal < 0.01 ? 'dry' : (brHit ? (brHit.min >= 8 ? '8.00"+' : `${brHit.min.toFixed(2)}–${brHit.max.toFixed(2)}"`) : '');
           coordBox.textContent = `${lat.toFixed(3)}, ${lon.toFixed(3)} • ${activeSrc}: ${qpeVal.toFixed(2)}" [${brTxt}] (${ratioPct}% FFG)`;
@@ -3227,9 +3232,9 @@
           centroid: [cLat, cLon],
           feature: f,
           cells: computeBasinGridCells(f.geometry, cLat, cLon),
-          srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
+          srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, MultiSensor: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
           activeQpe: 0,
-          activeFfg: 2.15,
+          activeFfg: NaN,
           ratio: 0,
           diff: -2.15,
           worstSrc: 'MRMS',
@@ -3256,9 +3261,9 @@
             centroid: [cLat, cLon],
             feature: cf,
             cells: computeBasinGridCells(cf.geometry, cLat, cLon),
-            srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
+            srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, MultiSensor: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
             activeQpe: 0,
-            activeFfg: 2.15,
+            activeFfg: NaN,
             ratio: 0,
             diff: -2.15,
             worstSrc: 'MRMS',
@@ -4154,12 +4159,66 @@
       { r: 152, g:  84, b: 198, val: 8.00 }
     ];
 
+    // Exact colors from the NOAA gridded FFG legend. val = middle of each color's range (inches).
     const NOAA_FFG_RGB_LUT = [
-      { r: 220, g:  38, b:  38, val: 0.85 }, { r: 249, g: 115, b:  22, val: 1.35 },
-      { r: 250, g: 204, b:  21, val: 1.85 }, { r:  34, g: 197, b:  94, val: 2.35 },
-      { r:  59, g: 130, b: 246, val: 3.00 }, { r: 103, g: 232, b: 249, val: 3.75 },
-      { r: 168, g:  85, b: 247, val: 4.50 }
+      { r: 255, g: 255, b: 255, val: 0.15 }, { r: 255, g:   0, b:   0, val: 0.375 },
+      { r: 255, g: 215, b:   0, val: 0.625 }, { r: 255, g: 255, b:   0, val: 0.875 },
+      { r: 127, g: 255, b:   0, val: 1.25 }, { r:   0, g: 139, b:   0, val: 1.75 },
+      { r:  30, g: 144, b: 255, val: 2.25 }, { r:   0, g: 238, b: 238, val: 2.75 },
+      { r:   0, g:   0, b: 255, val: 3.50 }, { r: 144, g:  44, b: 238, val: 4.50 },
+      { r: 139, g:   0, b: 139, val: 5.00 }
     ];
+
+    // Value formatter: shows n/a where there is no flash flood guidance
+    function fx(v, d) { return Number.isFinite(v) ? v.toFixed(d) : 'n/a'; }
+
+    function decodeFfgPixels(data) {
+      const out = new Float32Array(GRID_W * GRID_H);
+      let hits = 0;
+      for (let i = 0; i < GRID_W * GRID_H; i++) {
+        if (data[i * 4 + 3] < 25) continue; // transparent = no guidance
+        const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
+        for (const c of NOAA_FFG_RGB_LUT) {
+          if ((r - c.r) ** 2 + (g - c.g) ** 2 + (b - c.b) ** 2 <= 300) { out[i] = c.val; hits++; break; }
+        }
+      }
+      return { out, hits };
+    }
+
+    // NOAA's FFG server fails now and then (502), so try several times, then fall back to
+    // the last good copy for this office (up to 6 hours old). Never invents a value.
+    async function loadFfgGrid(layer, bbox) {
+      STATE.ffgCache = STATE.ffgCache || {};
+      const key = `${layer}|${bbox}`;
+      const url = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
+      for (const [n, wait] of [0, 1500, 3000, 5000].entries()) {
+        if (wait) await new Promise(r => setTimeout(r, wait));
+        try {
+          const img = new Image();
+          img.crossOrigin = 'Anonymous';
+          await new Promise((res, rej) => {
+            const t = setTimeout(() => rej(new Error('Image timeout')), 10000);
+            img.onload = () => { clearTimeout(t); res(); };
+            img.onerror = () => { clearTimeout(t); rej(new Error('Image error')); };
+            // time stamp stops the browser reusing an old guidance picture
+            img.src = `${url}&_=${n ? Date.now() : Math.floor(Date.now() / 900000)}`;
+          });
+          const cvs = document.createElement('canvas');
+          cvs.width = GRID_W;
+          cvs.height = GRID_H;
+          const ctx = cvs.getContext('2d', { willReadFrequently: true });
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(img, 0, 0, GRID_W, GRID_H);
+          const { out, hits } = decodeFfgPixels(ctx.getImageData(0, 0, GRID_W, GRID_H).data);
+          if (!hits) continue;
+          STATE.ffgCache[key] = { grid: out, at: Date.now() };
+          return { ok: true, grid: out, cached: false };
+        } catch (e) {}
+      }
+      const old = STATE.ffgCache[key];
+      if (old && Date.now() - old.at < 6 * 3600000) return { ok: true, grid: old.grid, cached: true, at: old.at };
+      return { ok: false, grid: new Float32Array(GRID_W * GRID_H), cached: false };
+    }
 
     // Pure-JS Single-Band 32-Bit IEEE Float (F32) GeoTIFF Reader for NOAA obs/mrms_qpe/ImageServer
     // IMPORTANT: NOAA's obs/mrms_qpe/ImageServer serves pixel values ALREADY IN INCHES (whereas raw NCEP GRIB2 is in mm)!
@@ -4793,7 +4852,7 @@
             const clampTag = clamped ? (finalBands.n > 0 ? ' [N-CLAMP]' : ' [S-CLAMP]') : '';
             const flipTag = flipUsed ? '' : ' flipY=false';
             const metaNorm = decoded.meta || normalizeGridMeta(decoded.grid || {});
-            STATE.mrmsMeta = {
+            const meta = {
               key: decoded.key,
               flipY: flipUsed,
               clamped,
@@ -4803,7 +4862,7 @@
               lat2: decoded.grid?.lat2
             };
             if (!clamped || hhTag !== '01H') {
-              return { ok: true, grid, src: `MRMS RadarOnly ${hhTag} (${stamp} Worker${flipTag}${clampTag})` };
+              return { ok: true, grid, meta, src: `MRMS RadarOnly ${hhTag} (${stamp} Worker${flipTag}${clampTag})` };
             }
           }
         } catch (e) {
@@ -5390,22 +5449,21 @@
 
     async function fetchLiveMrmsAndFfgGrids(hours, s3Succeeded, endMs, startMs = (endMs - hours * 3600000), jobId = STATE.jobCounter) {
       const bboxStr = `${GRID_BBOX.xmin},${GRID_BBOX.ymin},${GRID_BBOX.xmax},${GRID_BBOX.ymax}`;
-      const baseFfg = hours <= 0.3 ? 0.65 : (hours <= 0.6 ? 0.95 : (hours <= 1.2 ? 1.55 : (hours <= 3.2 ? 2.15 : (hours <= 6.2 ? 2.75 : (hours <= 12.5 ? 3.35 : 4.05)))));
-
       const ffgGrid = STATE.grids.FFG;
-      ffgGrid.fill(baseFfg);
+      ffgGrid.fill(0); // 0 = no guidance
 
       if (STATE.archiveMode) {
         setDiag('diagMrms', `Archive MRMS RadarOnly (${STATE.interval}): Fetching S3...`, 'busy');
         const archMrms = await fetchS3MrmsRadarOnlyGrib2(hours, endMs || Date.parse(STATE.archiveIso));
+        STATE.mrmsMeta = archMrms?.meta || null;
         if (archMrms && archMrms.ok) {
           STATE.grids.MRMS.set(archMrms.grid);
-          setDiag('diagMrms', `${archMrms.src} + FFG`, 'ok');
+          setDiag('diagMrms', `${archMrms.src} (no FFG in archive)`, 'warn');
         } else {
           for (let i = 0; i < GRID_W * GRID_H; i++) {
             STATE.grids.MRMS[i] = +(STATE.grids.HPE[i] * 0.72 + STATE.grids.Legacy[i] * 0.28).toFixed(3);
           }
-          setDiag('diagMrms', `Archive FFG (${baseFfg.toFixed(2)}") + S3 QPE`, 'ok');
+          setDiag('diagMrms', 'Archive: S3 QPE only (no FFG)', 'warn');
         }
         return;
       }
@@ -5414,13 +5472,13 @@
 
       // Official NOAA RFC Gridded FFG Image Sublayers: 1HR=3, 3HR=7, 6HR=11, 12HR=15, 24HR=19
       const ffgLayer = hours <= 1.2 ? 3 : (hours <= 3.2 ? 7 : (hours <= 6.2 ? 11 : (hours <= 12.5 ? 15 : 19)));
-      const ffgUrl = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bboxStr}&bboxSR=4326&layers=show:${ffgLayer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
 
       const [mrmsRes, ffgRes] = await Promise.all([
         STATE.interval === '12z-12z' ? fetchExactNoaaMrmsFloatGrid(25, bboxStr, endMs) : fetchExactNoaaMrmsFloatGrid(hours, bboxStr, endMs),
-        decodeNoaaRasterToGrid(ffgUrl, NOAA_FFG_RGB_LUT)
+        loadFfgGrid(ffgLayer, bboxStr)
       ]);
 
+      STATE.mrmsMeta = mrmsRes.meta || null;
       if (mrmsRes.ok) {
         STATE.grids.MRMS.set(mrmsRes.grid);
       } else {
@@ -5440,7 +5498,7 @@
 
       if (ffgRes.ok) {
         for (let i = 0; i < GRID_W * GRID_H; i++) {
-          if (ffgRes.grid[i] > 0.25) STATE.grids.FFG[i] = ffgRes.grid[i];
+          STATE.grids.FFG[i] = ffgRes.grid[i];
         }
       }
 
@@ -5450,7 +5508,9 @@
       }
 
       const mrmsLabel = hours <= 0.55 ? `${mrmsRes.src} (01H-ref)` : mrmsRes.src;
-      setDiag('diagMrms', `${mrmsLabel} + FFG`, mrmsRes.ok ? 'ok' : 'warn');
+      const ffgLabel = !ffgRes.ok ? 'NO FFG' : (ffgRes.cached ? `FFG (saved ${new Date(ffgRes.at).toISOString().slice(11, 16)}Z)` : 'FFG');
+      setDiag('diagMrms', `${mrmsLabel} + ${ffgLabel}`, mrmsRes.ok && ffgRes.ok && !ffgRes.cached ? 'ok' : 'warn');
+      if (!ffgRes.ok) showToast('FLASH FLOOD GUIDANCE UNAVAILABLE: ratios and differences show n/a. Do not read this as below FFG.');
     }
 
     // =========================================================================
@@ -6197,7 +6257,7 @@
             src: String(d.network || 'IEM/ASOS'),
             lat, lon,
             val: +val.toFixed(2),
-            ffg: sampleGridAtLatLon(STATE.grids.FFG, lat, lon) || 2.15
+            ffg: sampleGridAtLatLon(STATE.grids.FFG, lat, lon) || NaN
           });
         }
       }
@@ -6206,7 +6266,7 @@
 
       const addGauge = (id, name, src, g) => inCwa(g.lat, g.lon) && gaugesMap.set(id, {
         id, name, src, lat: g.lat, lon: g.lon, val: +g.val.toFixed(2),
-        ffg: sampleGridAtLatLon(STATE.grids.FFG, g.lat, g.lon) || 2.15
+        ffg: sampleGridAtLatLon(STATE.grids.FFG, g.lat, g.lon) || NaN
       });
 
       // Multi-hour ASOS/AWOS totals
@@ -6378,7 +6438,7 @@
           dcp.rows.forEach(r => {
             if (gauges.some(g => !g.untimed && haversineKm(g.lat, g.lon, r.lat, r.lon) < 0.5)) return;
             gauges.push({ id: `DCP_${r.id}`, name: r.name, src: 'DCP', lat: r.lat, lon: r.lon, val: +r.val.toFixed(2),
-              ffg: sampleGridAtLatLon(STATE.grids.FFG, r.lat, r.lon) || 2.15, aligned: r.aligned, tTo: r.to, period: `${hhmm(r.from)}-${hhmm(r.to)}Z` });
+              ffg: sampleGridAtLatLon(STATE.grids.FFG, r.lat, r.lon) || NaN, aligned: r.aligned, tTo: r.to, period: `${hhmm(r.from)}-${hhmm(r.to)}Z` });
             added++; if (!r.aligned) late++;
           });
           STATE.gauges = gauges;
@@ -6467,16 +6527,16 @@
         const rk = i < 0 ? null : nearestRadar(i, radars);
         if (rk) gauges.push({ i, rk, ...data });
       };
-      airports.forEach(a => { if (GAUGE_OVERRIDES[a.id] !== 'ignore') add(a.lat, a.lon, { readings: a.readings }); });
+      airports.forEach(a => { if (GAUGE_OVERRIDES[a.id] !== 'ignore') add(a.lat, a.lon, { id: a.id, readings: a.readings }); });
       rows.forEach(row => {
         if (!row.series || GAUGE_OVERRIDES[`DCP_${row.id}`] === 'ignore') return;
         // a DCP at the same spot as an airport would count that rain twice
         if (airports.some(a => haversineKm(a.lat, a.lon, row.lat, row.lon) < 0.5)) return;
-        add(row.lat, row.lon, { series: row.series });
+        add(row.lat, row.lon, { id: row.id, series: row.series });
       });
 
       const top = Math.floor(endMs / HOUR) * HOUR;
-      const lists = {};
+      const lists = {}, pairList = [];
       for (let h = 0; h < BIAS_MAX_HOURS && !isStale(); h++) {
         const end = top - h * HOUR;
         const win = dcpWindow(end - HOUR, end, '1HR');
@@ -6494,7 +6554,7 @@
               const t = dcpTotal(g.series, win);
               if (t && Math.abs(t.to - end) <= 5 * MIN_MS) ({ val, to } = t);
             }
-            if (val >= 0.01) wet.push({ i: g.i, val, to });
+            if (val >= 0.01) wet.push({ i: g.i, val, to, id: g.id, type: g.readings ? 'airport' : 'DCP' });
           });
           if (!wet.length) continue;
           if (!lists[rk]) lists[rk] = await listS3Level3Scans(RADARS[rk].s3, 'DAA', top - BIAS_MAX_HOURS * HOUR, top + 600000);
@@ -6504,7 +6564,9 @@
             const scan = item && await fetchDaaScan(item, rk);
             if (!scan) continue;
             const radar = scanValueAtCell(rk, scan, w.i);
-            if (radar < 0.01 || w.val > Math.max(2.0, radar * 4.0 + 1.0)) continue; // no radar rain, or a gross gauge error
+            const skip = radar < 0.01 ? 'no radar rain' : w.val > Math.max(2.0, radar * 4.0 + 1.0) ? 'gauge too high' : '';
+            pairList.push({ rk, id: w.id, type: w.type, to: w.to, gauge: w.val, radar, skip });
+            if (skip) continue;
             st.g += w.val; st.r += radar; st.pairs++; st.hours = h + 1;
           }
         }
@@ -6518,7 +6580,7 @@
         const mfb = st.pairs >= BIAS_MIN_PAIRS ? Math.min(1.60, Math.max(0.50, st.g / st.r)) : 1.00;
         byRadar[rk] = { mfb, pairs: st.pairs, hours: st.hours };
       });
-      STATE.radarBias = { cwa, at: Date.now(), byRadar };
+      STATE.radarBias = { cwa, at: Date.now(), byRadar, pairList };
       return true;
     }
 
@@ -6684,7 +6746,7 @@
         const cells = b.cells || [];
         const cnt = Math.max(1, cells.length);
         const vDp = new Float32Array(cnt), vLg = new Float32Array(cnt), vHp = new Float32Array(cnt), vBh = new Float32Array(cnt), vMr = new Float32Array(cnt), vSb = new Float32Array(cnt);
-        let sFfg = 0;
+        let sFfg = 0, nFfg = 0;
         let peakCellQpe = 0;
         const activeSamples = new Float32Array(cnt);
 
@@ -6696,7 +6758,7 @@
           vBh[k] = gBh[c];
           vMr[k] = gMr[c];
           vSb[k] = gSb[c];
-          sFfg += ffgGrid[c];
+          if (ffgGrid[c] > 0) { sFfg += ffgGrid[c]; nFfg++; }
           const av = activeGridRef[c] || 0;
           activeSamples[k] = av;
           if (av > peakCellQpe) peakCellQpe = av;
@@ -6717,6 +6779,7 @@
         b.srcQpe.HPE        = +coreAvg(vHp, cnt).toFixed(3);
         b.srcQpe.BIASHPE    = +coreAvg(vBh, cnt).toFixed(3);
         b.srcQpe.MRMS       = +coreAvg(vMr, cnt).toFixed(3);
+        b.srcQpe.MultiSensor = +coreAvg(cells.map(c => STATE.grids.MultiSensor[c]), cnt).toFixed(3);
         b.srcQpe.TopPerf    = b.srcQpe[bestSrc];
         b.srcQpe.SmartBlend = +coreAvg(vSb, cnt).toFixed(3);
         b.srcQpe.AllBlend   = +((b.srcQpe.DualPol + b.srcQpe.Legacy + b.srcQpe.HPE + b.srcQpe.BIASHPE + b.srcQpe.MRMS) * 0.2).toFixed(3);
@@ -6735,7 +6798,7 @@
         b.worstSrc = hiS;
         b.bestSrc  = loS;
 
-        b.activeFfg = Math.max(0.5, +(sFfg / cnt).toFixed(2));
+        b.activeFfg = nFfg ? Math.max(0.5, +(sFfg / nFfg).toFixed(2)) : NaN;
         b.activeQpe = +(b.srcQpe[STATE.basinSource] ?? b.srcQpe.WorstCase).toFixed(2);
         b.ratio     = +((b.activeQpe / b.activeFfg) * 100).toFixed(1);
         b.diff      = +(b.activeQpe - b.activeFfg).toFixed(2);
@@ -6749,8 +6812,8 @@
         // Compute multi-duration Ratio profile & Max Ratio across 15MIN..24HR
         // Real values for each duration when loaded, otherwise just the selected one
         let series = basinDurationSeries(b);
-        if (!series.length) series = [{ int: curSpec.int, hours: curSpec.h, qpe: b.activeQpe, ffg: b.activeFfg, ratio: b.ratio }];
-        let bestDur = series.reduce((x, y) => (y.ratio > x.ratio ? y : x));
+        if (!series.length && Number.isFinite(b.ratio)) series = [{ int: curSpec.int, hours: curSpec.h, qpe: b.activeQpe, ffg: b.activeFfg, ratio: b.ratio }];
+        let bestDur = series.length ? series.reduce((x, y) => (y.ratio > x.ratio ? y : x)) : { int: STATE.interval, ratio: NaN };
         // the selected source can run higher than MRMS
         if (b.ratio > bestDur.ratio) bestDur = { int: STATE.interval, ratio: b.ratio };
         b.maxRatio = bestDur.ratio;
@@ -6986,7 +7049,7 @@
 
       if (STATE.basinPlotType === 'Ratio') {
         const minPct = Math.round(s * 1.5);
-        list = STATE.basins.filter(b => b.ratio >= minPct);
+        list = STATE.basins.filter(b => b.ratio >= minPct || (minPct <= 0 && Number.isNaN(b.ratio)));
         labelText = `Showing Ratio >= ${minPct}% (${list.length}/${STATE.basins.length} HUCs)`;
       } else if (STATE.basinPlotType === 'QPE') {
         const minIn = +(s * 0.04).toFixed(2);
@@ -7199,7 +7262,7 @@
 
     function buildBasinPopupHtml(b) {
       const rSt = getRatioStyle(b.ratio);
-      const statusTxt = b.ratio >= 100 ? 'FFG EXCEEDED' : (b.ratio >= 75 ? 'NEAR FFG' : (b.ratio >= 35 ? 'ELEVATED' : 'BELOW FFG'));
+      const statusTxt = !Number.isFinite(b.ratio) ? 'NO FFG' : b.ratio >= 100 ? 'FFG EXCEEDED' : (b.ratio >= 75 ? 'NEAR FFG' : (b.ratio >= 35 ? 'ELEVATED' : 'BELOW FFG'));
       const nearG = findNearestGaugeToBasin(b);
       const allRows = [
         ['DualPol',    b.srcQpe.DualPol,    'L3 DPR/DAA'],
@@ -7207,6 +7270,7 @@
         ['HPE',        b.srcQpe.HPE,        'Multi-RDA'],
         ['BIASHPE',    b.srcQpe.BIASHPE,    `MFB per radar`],
         ['MRMS',       b.srcQpe.MRMS,       'NOAA F32'],
+        ...(STATE.multiSensorStamp ? [['MultiSensor', b.srcQpe.MultiSensor, `Ends ${STATE.multiSensorStamp}`]] : []),
         ['WorstCase',  b.srcQpe.WorstCase,  `Max (${b.worstSrc})`],
         ['BestCase',   b.srcQpe.BestCase,   `Min (${b.bestSrc})`],
         ['AllBlend',   b.srcQpe.AllBlend,   '5-Src Mean'],
@@ -7225,8 +7289,8 @@
             <td style="padding:2px 4px;font-weight:${isSel ? '900' : '700'};color:${isSel ? '#ffeb3b' : '#bae6fd'};">${sName}${isTop ? ' ★' : ''}</td>
             <td style="padding:2px 4px;color:#94a3b8;font-size:9px;">${note}</td>
             <td style="padding:2px 4px;text-align:right;font-weight:800;color:#f8fafc;">${qVal.toFixed(2)}"</td>
-            <td style="padding:2px 4px;text-align:right;color:#7dd3fc;">${rPct.toFixed(0)}%</td>
-            <td style="padding:2px 4px;text-align:right;color:${dVal >= 0 ? '#fda4af' : '#94a3b8'};">${dVal >= 0 ? '+' : ''}${dVal.toFixed(2)}"</td>
+            <td style="padding:2px 4px;text-align:right;color:#7dd3fc;">${fx(rPct, 0)}%</td>
+            <td style="padding:2px 4px;text-align:right;color:${dVal >= 0 ? '#fda4af' : '#94a3b8'};">${dVal >= 0 ? '+' : ''}${fx(dVal, 2)}"</td>
           </tr>
         `;
       }).join('');
@@ -7242,7 +7306,7 @@
         const isMax = d.int === maxRInt;
         const isCur = d.int === STATE.interval;
         return `
-          <div class="hva-spark-col" title="${d.int}: ${d.qpe.toFixed(2)}&quot; / ${d.ffg.toFixed(2)}&quot; = ${d.ratio.toFixed(0)}%">
+          <div class="hva-spark-col" title="${d.int}: ${d.qpe.toFixed(2)}&quot; / ${fx(d.ffg, 2)}&quot; = ${fx(d.ratio, 0)}%">
             <div class="hva-spark-val">${Math.round(d.ratio)}%</div>
             <div class="hva-spark-bar" style="height:${pctH}%;background:${st.hex};outline:${isMax ? '1.5px solid #ffeb3b' : (isCur ? '1px solid #72e8ff' : 'none')};"></div>
             <div class="hva-spark-lbl" style="color:${isMax ? '#ffeb3b' : '#93c5fd'};font-weight:${isMax ? '900' : '700'};">${d.int.replace('MIN','m').replace('HR','h')}</div>
@@ -7253,7 +7317,7 @@
       const trendHist = STATE.basinTrendHistory[b.id] || [];
       const trendText = trendHist.length > 1
         ? trendHist.slice(-5).map(t => `${t.int} ${t.ratio.toFixed(0)}%`).join(' → ')
-        : `Baseline ${STATE.interval} ${b.ratio.toFixed(0)}%`;
+        : `Baseline ${STATE.interval} ${fx(b.ratio, 0)}%`;
 
       const streak = b.exceedStreak || 0;
       const guardHtml = b.isFfgJumpGuarded
@@ -7272,7 +7336,7 @@
         <div class="hva-spark-wrap">
           <div class="hva-spark-hdr">
             <span>${STATE.durGrids ? 'MRMS vs FFG by Duration (1h–24h)' : 'Ratio Profile (selected period)'}</span>
-            <span class="hva-max-ratio-pill" style="background:${maxRSt.hex};color:${maxRSt.text};">Max Ratio: ${maxR.toFixed(0)}% (${maxRInt})</span>
+            <span class="hva-max-ratio-pill" style="background:${maxRSt.hex};color:${maxRSt.text};">Max Ratio: ${fx(maxR, 0)}% (${maxRInt})</span>
           </div>
           <div class="hva-spark-bars">${sparkBarsHtml}</div>
           <div style="margin-top:3px;font-size:8.5px;color:#94a3b8;font-family:Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Trend: ${trendText}</div>
@@ -7298,8 +7362,8 @@
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;text-align:center;background:#041220;border:1px solid #1b446c;border-radius:4px;padding:4px;margin-bottom:5px;font-family:Consolas,monospace;">
             <div><div style="font-size:8.5px;color:#93c5fd;">${STATE.interval} Avg QPE</div><div style="font-size:12px;font-weight:900;color:#ffeb3b;">${b.activeQpe.toFixed(2)}"</div></div>
             <div><div style="font-size:8.5px;color:#93c5fd;">P90 / Peak</div><div style="font-size:11px;font-weight:900;color:#e2e8f0;">${(b.p90Qpe ?? b.activeQpe).toFixed(2)}" / ${(b.peakQpe ?? b.activeQpe).toFixed(2)}"</div></div>
-            <div><div style="font-size:8.5px;color:#93c5fd;">${STATE.interval} FFG</div><div style="font-size:12px;font-weight:900;color:#bae6fd;">${b.activeFfg.toFixed(2)}"</div></div>
-            <div><div style="font-size:8.5px;color:#93c5fd;">Ratio / Diff</div><div style="font-size:11px;font-weight:900;color:#38bdf8;">${b.ratio.toFixed(1)}% <span style="font-size:9.5px;color:#cbd5e1;">(${b.diff >= 0 ? '+' : ''}${b.diff.toFixed(2)}")</span></div></div>
+            <div><div style="font-size:8.5px;color:#93c5fd;">${STATE.interval} FFG</div><div style="font-size:12px;font-weight:900;color:#bae6fd;">${fx(b.activeFfg, 2)}"</div></div>
+            <div><div style="font-size:8.5px;color:#93c5fd;">Ratio / Diff</div><div style="font-size:11px;font-weight:900;color:#38bdf8;">${fx(b.ratio, 1)}% <span style="font-size:9.5px;color:#cbd5e1;">(${b.diff >= 0 ? '+' : ''}${fx(b.diff, 2)}")</span></div></div>
           </div>
           <div style="font-size:9.5px;color:#fde047;font-family:Consolas,monospace;margin-bottom:5px;">
             Est. Basin ARI: <b>${(b.ariYears || 0).toFixed(1)} yr</b> • AEP: <b>${(b.aepPct || 0).toFixed(1)}%</b> (Atlas 14 proxy)
@@ -7429,14 +7493,14 @@
             });
 
             const metricSummary = STATE.basinPlotType === 'QPE'
-              ? `QPE: ${b.activeQpe.toFixed(2)}" (FFG ${b.activeFfg.toFixed(2)}")`
+              ? `QPE: ${b.activeQpe.toFixed(2)}" (FFG ${fx(b.activeFfg, 2)}")`
               : (STATE.basinPlotType === 'Diff'
-                ? `Diff: ${b.diff >= 0 ? '+' : ''}${b.diff.toFixed(2)}" (QPE ${b.activeQpe.toFixed(2)}")`
+                ? `Diff: ${b.diff >= 0 ? '+' : ''}${fx(b.diff, 2)}" (QPE ${b.activeQpe.toFixed(2)}")`
                 : (STATE.basinPlotType === 'FFG'
-                  ? `FFG: ${b.activeFfg.toFixed(2)}" (QPE ${b.activeQpe.toFixed(2)}")`
+                  ? `FFG: ${fx(b.activeFfg, 2)}" (QPE ${b.activeQpe.toFixed(2)}")`
                   : (STATE.basinPlotType === 'ARI'
                     ? `ARI: ${(b.ariYears || 0).toFixed(1)} yr (AEP ${(b.aepPct || 0).toFixed(1)}%)`
-                    : `Ratio: ${b.ratio.toFixed(1)}% (${b.activeQpe.toFixed(2)}" / ${b.activeFfg.toFixed(2)}") • MaxR: ${Math.round(b.maxRatio || b.ratio)}% (${b.maxRatioInt || STATE.interval})`)));
+                    : `Ratio: ${fx(b.ratio, 1)}% (${b.activeQpe.toFixed(2)}" / ${fx(b.activeFfg, 2)}") • MaxR: ${fx(b.maxRatio || b.ratio, 0)}% (${b.maxRatioInt || STATE.interval})`)));
             poly.bindTooltip(`<b>${b.name}</b><br>${metricSummary}`, {
               sticky: true,
               direction: 'top',
@@ -7479,7 +7543,7 @@
               html: `<div class="precip-pt-lbl" style="font-size:${fontPx}px;color:${lblColor};">${g.val.toFixed(2)}${g.aligned === false && !g.radarAt ? '*' : ''}${GAUGE_OVERRIDES[g.id] === 'ignore' ? ' ✕' : (suspect ? '?' : '')}</div>`
             });
             L.marker([g.lat, g.lon], { icon })
-              .bindPopup(`<b>${g.name} (${g.id})</b><br>Source: ${g.src}<br>${STATE.interval} Accum: <b>${g.val.toFixed(2)}"</b>${g.untimed ? '<br>Timing not verified (IEM current feed); not used for bias' : ''}${g.period ? `<br>Gauge period: ${g.period}${g.aligned === false ? (g.radarAt ? ' (late; compared with radar for this period)' : ' (ends earlier than radar; not used for bias)') : ''}` : ''}${g.radarAt ? `<br>Radar, same period: DualPol ${g.radarAt.DualPol.toFixed(2)}" • HPE ${g.radarAt.HPE.toFixed(2)}"` : ''}<br>Local FFG: ${g.ffg.toFixed(2)}" (${ratio.toFixed(0)}%)${gaugeControlsHtml(g)}`)
+              .bindPopup(`<b>${g.name} (${g.id})</b><br>Source: ${g.src}<br>${STATE.interval} Accum: <b>${g.val.toFixed(2)}"</b>${g.untimed ? '<br>Timing not verified (IEM current feed); not used for bias' : ''}${g.period ? `<br>Gauge period: ${g.period}${g.aligned === false ? (g.radarAt ? ' (late; compared with radar for this period)' : ' (ends earlier than radar; not used for bias)') : ''}` : ''}${g.radarAt ? `<br>Radar, same period: DualPol ${g.radarAt.DualPol.toFixed(2)}" • HPE ${g.radarAt.HPE.toFixed(2)}"` : ''}<br>Local FFG: ${fx(g.ffg, 2)}" (${fx(ratio, 0)}%)${gaugeControlsHtml(g)}`)
               .addTo(oGrp);
           }
         }
@@ -7557,6 +7621,7 @@
         if (col === 'diff') { va = a.diff;      vb = b.diff; }
         if (col === 'ari')  { va = a.ariYears || 0; vb = b.ariYears || 0; }
         if (col === 'maxr') { va = a.maxRatio || 0; vb = b.maxRatio || 0; }
+        if (Number.isNaN(va)) va = -1e9; if (Number.isNaN(vb)) vb = -1e9;
         return asc ? (va - vb) : (vb - va);
       });
 
@@ -7571,11 +7636,11 @@
           <tr data-bid="${b.id}">
             <td style="font-family:Arial,sans-serif;font-weight:700;color:#e0f2fe;">${b.name} <span style="color:#64748b;font-size:9px;">(${b.hucCode.slice(-4)})</span>${b.isFfgJumpGuarded ? ' <span class="hva-guard-chip hva-guard-ffgjump">FFGΔ</span>' : (b.isPersistedAlert ? ' <span class="hva-guard-chip hva-guard-persist">2×</span>' : '')}${b.isHailContam ? ' <span class="hva-guard-chip hva-guard-hail">HAIL</span>' : ''}${b.isBrightBandRing ? ' <span class="hva-guard-chip hva-guard-bb">BB</span>' : ''}</td>
             <td style="background:${qBg};color:${b.activeQpe < 0.01 ? '#94a3b8' : qFg};font-weight:800;">${b.activeQpe.toFixed(2)}</td>
-            <td style="background:#0f2942;color:#bae6fd;">${b.activeFfg.toFixed(2)}</td>
-            <td style="background:${rSt.hex};color:${rSt.text};font-weight:800;">${b.ratio.toFixed(1)}%</td>
-            <td style="background:${dSt.hex};color:${dSt.text};font-weight:800;">${b.diff >= 0 ? '+' : ''}${b.diff.toFixed(2)}</td>
+            <td style="background:#0f2942;color:#bae6fd;">${fx(b.activeFfg, 2)}</td>
+            <td style="background:${rSt.hex};color:${rSt.text};font-weight:800;">${fx(b.ratio, 1)}%</td>
+            <td style="background:${dSt.hex};color:${dSt.text};font-weight:800;">${b.diff >= 0 ? '+' : ''}${fx(b.diff, 2)}</td>
             <td style="background:${aSt.hex};color:${aSt.text};font-weight:800;">${(b.ariYears || 0).toFixed(1)}y</td>
-            <td style="background:${getRatioStyle(b.maxRatio || b.ratio).hex};color:${getRatioStyle(b.maxRatio || b.ratio).text};font-weight:900;" title="Peak ${b.maxRatioInt || STATE.interval}">${Math.round(b.maxRatio || b.ratio)}%</td>
+            <td style="background:${getRatioStyle(b.maxRatio || b.ratio).hex};color:${getRatioStyle(b.maxRatio || b.ratio).text};font-weight:900;" title="Peak ${b.maxRatioInt || STATE.interval}">${fx(b.maxRatio || b.ratio, 0)}%</td>
           </tr>
         `;
       }).join('');
@@ -8056,7 +8121,7 @@
       const srcKey = activeSrc === 'TopPerf' ? STATE.topPerformer : activeSrc;
       const dLon = (GRID_BBOX.xmax - GRID_BBOX.xmin) / GRID_W;
       const dLat = (GRID_BBOX.ymax - GRID_BBOX.ymin) / GRID_H;
-      const keys = ['DualPol', 'Legacy', 'HPE', 'BIASHPE', 'MRMS', 'WorstCase'];
+      const keys = ['DualPol', 'Legacy', 'HPE', 'BIASHPE', 'MRMS', 'MultiSensor', 'WorstCase'];
 
       const stats = keys.map(k => {
         const g = STATE.grids[k];
@@ -8112,6 +8177,22 @@
       };
     }
 
+    // Gauge and radar values behind each radar's multiplier
+    function biasPairsHtml() {
+      const b = STATE.radarBias;
+      if (!currentRadarBias() || !b?.pairList?.length || b.cwa !== STATE.activeCwa) return '<div style="margin-top:8px;font-size:11px;color:#cbd5e1;">No bias pairs yet.</div>';
+      return Object.keys(b.byRadar).map(rk => {
+        const list = b.pairList.filter(p => p.rk === rk);
+        if (!list.length) return '';
+        const used = list.filter(p => !p.skip);
+        const g = used.reduce((a, p) => a + p.gauge, 0), r = used.reduce((a, p) => a + p.radar, 0);
+        return `<div style="margin-top:8px;font-size:11px;color:#93c5fd;"><b>${rk}</b>: ${used.length} pairs, gauges ${g.toFixed(2)}", radar ${r.toFixed(2)}", raw ratio ${r > 0 ? (g / r).toFixed(2) : '--'}${used.length >= BIAS_MIN_PAIRS && r > 0 && (g / r > 1.6 || g / r < 0.5) ? ` (capped at ${b.byRadar[rk].mfb.toFixed(2)}x)` : ''}</div>
+          <table class="hva-table"><thead><tr><th>Gauge</th><th>Hour end (Z)</th><th>Gauge</th><th>Radar</th><th>Note</th></tr></thead><tbody>${list.map(p => `
+          <tr><td>${p.id} (${p.type})</td><td>${new Date(p.to).toISOString().slice(11, 16)}</td><td>${p.gauge.toFixed(2)}</td><td>${p.radar.toFixed(2)}</td><td>${p.skip || 'used'}</td></tr>`).join('')}
+          </tbody></table>`;
+      }).join('');
+    }
+
     function openGridDiagModal() {
       const info = inspectGridDiagnostics();
       const rows = info.stats.map(s => `
@@ -8164,6 +8245,7 @@
             </thead>
             <tbody>${rows}</tbody>
           </table>
+          ${biasPairsHtml()}
         </div>
       `);
       const zrSel = document.getElementById('diagZrSelect');
@@ -8224,14 +8306,13 @@
       if (STATE.archiveMode) { STATE.durGrids = null; return; }
       const cwa = STATE.activeCwa;
       const key = `${cwa}|${Math.floor(endMs / 600000)}`;
-      if (STATE.durGrids?.key === key) return;
+      if (STATE.durGrids?.key === key && STATE.durGrids.list.length === PROFILE_DURATIONS.length) return;
       if (STATE.durGrids && STATE.durGrids.cwa !== cwa) STATE.durGrids = null;
       const bbox = `${GRID_BBOX.xmin},${GRID_BBOX.ymin},${GRID_BBOX.xmax},${GRID_BBOX.ymax}`;
       const list = [];
       for (const [int, h, layer] of PROFILE_DURATIONS) {
         try {
-          const ffgUrl = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
-          const [qpe, ffg] = await Promise.all([fetchExactNoaaMrmsFloatGrid(h, bbox, endMs), decodeNoaaRasterToGrid(ffgUrl, NOAA_FFG_RGB_LUT)]);
+          const [qpe, ffg] = await Promise.all([fetchExactNoaaMrmsFloatGrid(h, bbox, endMs), loadFfgGrid(layer, bbox)]);
           // the fallback images follow the selected interval or are only approximate, so they are not used here
           if (qpe.ok && ffg.ok && !/^(RFC|IEM)/.test(qpe.src)) list.push({ int, h, qpe: Float32Array.from(qpe.grid), ffg: Float32Array.from(ffg.grid) });
         } catch (e) {}
@@ -8249,12 +8330,42 @@
         let q = 0, f = 0, n = 0;
         for (const c of b.cells) {
           q += d.qpe[c] || 0;
-          if (d.ffg[c] > 0.25) { f += d.ffg[c]; n++; }
+          if (d.ffg[c] > 0) { f += d.ffg[c]; n++; }
         }
         if (!n) return null; // no guidance here: leave the bar out rather than assume a value
         const qpe = q / b.cells.length, ffg = Math.max(0.5, f / n);
         return { int: d.int, hours: d.h, qpe: +qpe.toFixed(2), ffg: +ffg.toFixed(2), ratio: +(qpe / ffg * 100).toFixed(1) };
       }).filter(Boolean);
+    }
+
+    // MRMS Multi-Sensor QPE (gauge-corrected radar, Mountain Mapper, model). Its own source, never blended.
+    // Hourly files; Pass 2 has the most gauges, Pass 1 is the quicker fallback.
+    async function loadMultiSensor(endMs, jobId) {
+      const tag = { '1HR': '01H', '3HR': '03H', '6HR': '06H', '12HR': '12H', '24HR': '24H' }[STATE.interval];
+      let grid = null, stamp = '', pass = '';
+      if (tag && MRMS_CLIENT.worker) {
+        for (const p of ['Pass2', 'Pass1']) {
+          try {
+            const d = await MRMS_CLIENT.fetchAndDecode(`MultiSensor_QPE_${tag}_${p}_00.00`, endMs);
+            const m = d.key.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/);
+            const at = m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : NaN;
+            if (!(endMs - at < 3 * 3600000 && at - endMs < 600000)) continue; // too old, or the wrong time
+            grid = MRMS_CLIENT.cropToRegionalGrid(d, { flipY: true }) || new Float32Array(GRID_W * GRID_H); // null = dry
+            stamp = `${m[4]}:${m[5]}Z`; pass = p;
+            break;
+          } catch (e) {}
+          if (jobId !== STATE.jobCounter) return;
+        }
+      }
+      if (jobId !== STATE.jobCounter) return;
+      if (grid) STATE.grids.MultiSensor.set(grid); else STATE.grids.MultiSensor.fill(0);
+      STATE.multiSensorStamp = grid ? stamp : '';
+      const btn = document.getElementById('btnMultiSensor');
+      btn.disabled = !grid;
+      btn.style.opacity = grid ? '' : '0.4';
+      btn.title = grid ? `MRMS Multi-Sensor ${STATE.interval} ${pass}, ending ${stamp}` : `MRMS Multi-Sensor has no current ${STATE.interval} file (it comes in 1, 3, 6, 12 and 24 hr)`;
+      // never leave an empty grid on the map looking like a dry one
+      if (!grid && STATE.basinSource === 'MultiSensor') document.querySelector('[data-src="WorstCase"]').click();
     }
 
     async function runFullHydroPipeline() {
@@ -8276,7 +8387,8 @@
 
       await Promise.all([
         fetchLiveMrmsAndFfgGrids(hours, s3Ok, endMs, startMs, jobId),
-        fetchLiveGaugesRiversAndWarnings(startMs, endMs, hours)
+        fetchLiveGaugesRiversAndWarnings(startMs, endMs, hours),
+        loadMultiSensor(endMs, jobId).catch(e => console.warn('Multi-Sensor:', e))
       ]);
       if (jobId !== STATE.jobCounter) return;
 
@@ -8292,7 +8404,31 @@
       document.querySelectorAll('#tabsRight button').forEach(b => b.classList.toggle('active', b.dataset.view === STATE.rightView));
     }
 
+    // Which source runs highest and lowest across all the office's basins, for the WorstCase/BestCase hovers
+    function caseSourceSummary(highest) {
+      const word = highest ? 'highest' : 'lowest';
+      const wet = STATE.basins.filter(b => PRIMARY_SOURCES.some(s => b.srcQpe[s] >= 0.01));
+      if (!wet.length) return `No rain in any basin, so no source is ${word}.`;
+      const stats = PRIMARY_SOURCES.map(src => {
+        let sum = 0, wins = 0;
+        wet.forEach(b => {
+          sum += b.srcQpe[src] || 0;
+          const vals = PRIMARY_SOURCES.map(s => b.srcQpe[s] || 0);
+          const target = highest ? Math.max(...vals) : Math.min(...vals);
+          const tied = vals.filter(v => v === target).length; // a tie is shared
+          if ((b.srcQpe[src] || 0) === target) wins += 1 / tied;
+        });
+        return { src, avg: sum / wet.length, pct: wins / wet.length * 100 };
+      }).sort((a, b) => highest ? b.avg - a.avg : a.avg - b.avg);
+      return `${word[0].toUpperCase() + word.slice(1)} on average: ${stats[0].src}\n(${wet.length} basins with rain, ${STATE.interval})\n` +
+        stats.map(x => `${x.src}: avg ${x.avg.toFixed(2)}", ${word} in ${x.pct.toFixed(0)}% of basins`).join('\n');
+    }
+
     function bindEvents() {
+      [['WorstCase', true], ['BestCase', false]].forEach(([src, highest]) => {
+        const btn = document.querySelector(`[data-src="${src}"]`);
+        btn.addEventListener('mouseenter', () => { btn.title = caseSourceSummary(highest); });
+      });
       // Time Interval Buttons
       document.querySelectorAll('#intervalBtns button').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -8484,8 +8620,8 @@
             custom.push({
               id: `CUST_${i}`, hucCode: String(code), name: String(name), states: '', areaSqMi: 35,
               centroid: [cLat, cLon], feature: f, cells: computeBasinGridCells(f.geometry, cLat, cLon),
-              srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
-              activeQpe: 0, activeFfg: 2.15, ratio: 0, diff: -2.15, worstSrc: 'MRMS', bestSrc: 'Legacy'
+              srcQpe: { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0, MultiSensor: 0, TopPerf: 0, WorstCase: 0, BestCase: 0, AllBlend: 0, SmartBlend: 0 },
+              activeQpe: 0, activeFfg: NaN, ratio: NaN, diff: NaN, worstSrc: 'MRMS', bestSrc: 'Legacy'
             });
           }
           if (!custom.length) { showToast('No polygons within WFO PAH domain found.'); return; }
