@@ -1,0 +1,29 @@
+name: Build Atlas 14 tiles
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [build_atlas14.py, .github/workflows/atlas14.yml]
+permissions:
+  contents: write
+  actions: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install numpy
+      - run: python3 build_atlas14.py
+      - name: Save the tiles and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          du -sh atlas14
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add atlas14
+          git diff --cached --quiet || git commit -m "Add NOAA Atlas 14 tiles"
+          git pull --rebase
+          git push
+          gh workflow run collect.yml

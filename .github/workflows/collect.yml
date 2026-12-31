@@ -25,7 +25,7 @@ jobs:
         env:
           CWAS: "PAH,MTR,LOX"
       - name: Add the program
-        run: cp index.html site/
+        run: cp index.html site/ && if [ -d atlas14 ]; then cp -r atlas14 site/; fi
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
