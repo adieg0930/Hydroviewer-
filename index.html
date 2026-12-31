@@ -1394,12 +1394,6 @@
       brightBandFlaggedBasins: [],
       countdownSec: 300,
       jobCounter: 0,
-      atlas14: {
-        // Approximate CONUS/Mid-South baseline return-period depths (inches) for log-interpolation fallback
-        periods: [1, 2, 5, 10, 25, 50, 100, 200, 500, 1000],
-        durationScale: { '15MIN': 0.18, '30MIN': 0.29, '1HR': 0.42, '3HR': 0.62, '6HR': 0.78, '12HR': 0.92, '24HR': 1.0, '12z-12z': 1.0 },
-        base24HrDepths: [2.9, 3.5, 4.4, 5.2, 6.4, 7.4, 8.5, 9.7, 11.4, 12.8]
-      },
       grids: {
         DualPol:    new Float32Array(GRID_W * GRID_H),
         Legacy:     new Float32Array(GRID_W * GRID_H),
@@ -2296,6 +2290,7 @@
     }
 
     function getAriStyle(ari) {
+      if (!Number.isFinite(ari)) return { hex: '#475569', text: '#cbd5e1', lbl: 'No Atlas 14' };
       if (ari >= 500) return { hex: '#ffffff', text: '#000', lbl: '500+ yr' };
       if (ari >= 100) return { hex: '#d946ef', text: '#fff', lbl: '100 yr' };
       if (ari >= 50)  return { hex: '#991b1b', text: '#fff', lbl: '50 yr' };
@@ -2307,26 +2302,122 @@
       return { hex: '#334155', text: '#cbd5e1', lbl: '<1 yr' };
     }
 
-    function estimateBasinAriYears(qpeInches, interval, lat) {
-      if (!Number.isFinite(qpeInches) || qpeInches <= 0.05) return 0;
-      const scale = STATE.atlas14.durationScale[interval] ?? 0.62;
-      // Subtle latitude gradient to approximate warmer Gulf/Southeast moisture vs northern tier
-      const latFactor = Math.max(0.75, Math.min(1.25, 1.0 + (34.0 - (lat || 37.0)) * 0.025));
-      const periods = STATE.atlas14.periods;
-      const depths = STATE.atlas14.base24HrDepths.map(d => d * scale * latFactor);
+    // NOAA Atlas 14 point precipitation frequency, cut into 2x2 degree tiles in atlas14/
+    const ATLAS14 = { index: null, tiles: {}, busy: false, retryAt: 0 };
+    const fmtAri = v => !Number.isFinite(v) ? 'n/a' : v < 1 ? '<1y' : v >= 1000 ? '1000y+' : `${v < 10 ? v.toFixed(1) : Math.round(v)}y`;
 
-      if (qpeInches <= depths[0]) {
-        return +(Math.max(0.1, (qpeInches / Math.max(0.1, depths[0])) * periods[0])).toFixed(2);
+    async function fetchAtlas14Tile(name) {
+      const res = await fetch(`atlas14/t_${name}.bin.gz`);
+      if (!res.ok) throw new Error(`Atlas 14 tile ${name}: ${res.status}`);
+      let buf = await res.arrayBuffer();
+      const head = new Uint8Array(buf, 0, 2);
+      if (head[0] === 0x1f && head[1] === 0x8b) {
+        buf = await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
       }
-      for (let i = 0; i < depths.length - 1; i++) {
-        if (qpeInches <= depths[i + 1]) {
-          const frac = (qpeInches - depths[i]) / Math.max(1e-6, depths[i + 1] - depths[i]);
-          const logAri = Math.log(periods[i]) + frac * (Math.log(periods[i + 1]) - Math.log(periods[i]));
-          return +Math.exp(logAri).toFixed(1);
+      return new Uint16Array(buf);
+    }
+
+    // Gives every basin its depth table (durations x return periods, inches), or null where not covered
+    async function ensureAtlas14(basins) {
+      if (ATLAS14.busy || Date.now() < ATLAS14.retryAt) return;
+      ATLAS14.busy = true;
+      try {
+        if (!ATLAS14.index) {
+          const res = await fetch('atlas14/index.json', { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`Atlas 14 index: ${res.status}`);
+          ATLAS14.index = await res.json();
+        }
+        const ix = ATLAS14.index, have = new Set(ix.tiles);
+        const dLon = (GRID_BBOX.xmax - GRID_BBOX.xmin) / GRID_W, dLat = (GRID_BBOX.ymax - GRID_BBOX.ymin) / GRID_H;
+        const points = b => {
+          const cells = b.cells || [], step = Math.max(1, Math.floor(cells.length / 25)), out = [];
+          for (let i = 0; i < cells.length; i += step) {
+            const c = cells[i];
+            out.push([GRID_BBOX.ymax - (Math.floor(c / GRID_W) + 0.5) * dLat, GRID_BBOX.xmin + (c % GRID_W + 0.5) * dLon]);
+          }
+          if (!out.length && b.centroid) out.push(b.centroid);
+          return out;
+        };
+        const tileName = (lat, lon) => `${Math.floor(lat / ix.deg)}_${Math.floor(lon / ix.deg)}`;
+        const todo = basins.filter(b => b.atlas === undefined).map(b => ({ b, pts: points(b) }));
+        const need = new Set();
+        todo.forEach(t => t.pts.forEach(([la, lo]) => { const n = tileName(la, lo); if (have.has(n) && !ATLAS14.tiles[n]) need.add(n); }));
+        await Promise.all([...need].map(async n => { ATLAS14.tiles[n] = await fetchAtlas14Tile(n); }));
+        const nd = ix.hours.length, na = ix.aris.length, area = ix.size * ix.size;
+        todo.forEach(({ b, pts }) => {
+          const sum = new Float64Array(nd * na), cnt = new Uint16Array(nd * na);
+          pts.forEach(([la, lo]) => {
+            const t = ATLAS14.tiles[tileName(la, lo)];
+            if (!t) return;
+            const row = Math.floor((la - Math.floor(la / ix.deg) * ix.deg) / ix.cell);
+            const col = Math.floor((lo - Math.floor(lo / ix.deg) * ix.deg) / ix.cell);
+            for (let k = 0; k < nd * na; k++) {
+              const v = t[k * area + row * ix.size + col];
+              if (v > 0) { sum[k] += v / 100; cnt[k]++; }
+            }
+          });
+          b.atlas = cnt.some(n => n > 0) ? Array.from(sum, (v, k) => cnt[k] ? v / cnt[k] : NaN) : null;
+        });
+      } catch (e) {
+        console.warn('Atlas 14 not loaded:', e.message);
+        ATLAS14.retryAt = Date.now() + 60000;
+      } finally {
+        ATLAS14.busy = false;
+      }
+      updateAriButton();
+      if (Date.now() >= ATLAS14.retryAt) recomputeAllFfmpBasinsAndRender();
+    }
+
+    // ARI button is only lit when the selected office has Atlas 14 data
+    function updateAriButton() {
+      const btn = document.querySelector('#plotTypeBtns button[data-type="ARI"]');
+      if (!btn) return;
+      const basins = STATE.basins || [];
+      const covered = basins.some(b => b.atlas);
+      const pending = basins.some(b => b.atlas === undefined);
+      btn.disabled = !covered;
+      btn.style.opacity = covered ? '' : '0.35';
+      btn.style.cursor = covered ? '' : 'not-allowed';
+      btn.title = covered ? 'Average recurrence interval from NOAA Atlas 14 (basin average)'
+        : pending ? 'Loading NOAA Atlas 14...' : `NOAA Atlas 14 has no data for ${STATE.activeCwa}`;
+      if (!covered && !pending && STATE.basinPlotType === 'ARI') {
+        document.querySelector('#plotTypeBtns button[data-type="Ratio"]').click();
+      }
+    }
+
+    // Hours of rain in the current window (since 12Z grows through the day)
+    function ariWindowHours() {
+      const fixed = { '15MIN': 0.25, '30MIN': 0.5, '1HR': 1, '3HR': 3, '6HR': 6, '12HR': 12, '24HR': 24 }[STATE.interval];
+      if (fixed) return fixed;
+      const d = new Date((STATE.archiveMode && Date.parse(STATE.archiveIso)) || Date.now());
+      const h = (d.getUTCHours() + d.getUTCMinutes() / 60 - 12 + 24) % 24;
+      return h || 24;
+    }
+
+    // Return period (years) of a rain depth; NaN = no data, 0 = less than 1 year
+    function basinAriYears(b, qpeInches, hours) {
+      const ix = ATLAS14.index;
+      if (!ix || !b.atlas || !Number.isFinite(qpeInches)) return NaN;
+      if (qpeInches <= 0.05) return 0;
+      const H = ix.hours, na = ix.aris.length;
+      const h = Math.min(Math.max(hours, H[0]), H[H.length - 1]);
+      let i = 0;
+      while (i < H.length - 2 && h > H[i + 1]) i++;
+      const f = Math.log(h / H[i]) / Math.log(H[i + 1] / H[i]);
+      const depth = k => {
+        const lo = b.atlas[i * na + k], hi = b.atlas[(i + 1) * na + k];
+        return lo * Math.pow(hi / lo, f);
+      };
+      if (!(depth(0) > 0)) return NaN;
+      if (qpeInches < depth(0)) return 0;
+      for (let k = 0; k < na - 1; k++) {
+        const lo = depth(k), hi = depth(k + 1);
+        if (qpeInches < hi) {
+          const g = (qpeInches - lo) / Math.max(1e-6, hi - lo);
+          return +(ix.aris[k] * Math.pow(ix.aris[k + 1] / ix.aris[k], g)).toFixed(1);
         }
       }
-      const lastRatio = qpeInches / Math.max(0.1, depths[depths.length - 1]);
-      return +Math.min(1000, periods[periods.length - 1] * Math.pow(lastRatio, 1.6)).toFixed(0);
+      return ix.aris[na - 1];
     }
 
     function getBasinColor(b) {
@@ -2336,7 +2427,7 @@
       }
       if (STATE.basinPlotType === 'Diff') return getDiffStyle(b.diff).hex;
       if (STATE.basinPlotType === 'FFG')  return getFfgStyle(b.activeFfg).hex;
-      if (STATE.basinPlotType === 'ARI')  return getAriStyle(b.ariYears || 0).hex;
+      if (STATE.basinPlotType === 'ARI')  return getAriStyle(b.ariYears).hex;
       return getRatioStyle(b.ratio).hex;
     }
 
@@ -6311,6 +6402,7 @@
     // FFMP 5-SOURCE + 5-BLEND BASIN AGGREGATION, BIAS VERIFICATION & AUTO-FILTER
     // =========================================================================
     function recomputeAllFfmpBasinsAndRender() {
+      if ((STATE.basins || []).some(b => b.atlas === undefined)) { updateAriButton(); ensureAtlas14(STATE.basins); }
       // 1. Apply each radar's mean-field bias (BIASHPE = MFB * HPE) and compute per-source MAE against active rain gauges (with AWIPS gross-error QC)
       let wetPairs = 0;
       const errSums = { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0 };
@@ -6522,8 +6614,9 @@
         b.activeQpe = +(b.srcQpe[STATE.basinSource] ?? b.srcQpe.WorstCase).toFixed(2);
         b.ratio     = +((b.activeQpe / b.activeFfg) * 100).toFixed(1);
         b.diff      = +(b.activeQpe - b.activeFfg).toFixed(2);
-        b.ariYears  = estimateBasinAriYears(b.activeQpe, STATE.interval, b.centroid?.[0]);
-        b.aepPct    = b.ariYears > 0 ? +((1 - Math.exp(-1 / b.ariYears)) * 100).toFixed(1) : 0;
+        b.ariYears  = basinAriYears(b, b.activeQpe, ariWindowHours());
+        // AEP is only meaningful from the 1-year level up
+        b.aepPct    = b.ariYears >= 1 ? +((1 - Math.exp(-1 / b.ariYears)) * 100).toFixed(1) : NaN;
 
         if (b.ratio >= 1.0) wetBasinsCount++;
         const worstR = (b.srcQpe.WorstCase / b.activeFfg) * 100;
@@ -6781,7 +6874,7 @@
         labelText = `Showing FFG <= ${maxFfg.toFixed(2)}" (${list.length}/${STATE.basins.length} HUCs)`;
       } else {
         const minAri = +(s * 1.0).toFixed(1);
-        list = STATE.basins.filter(b => (b.ariYears || 0) >= minAri);
+        list = STATE.basins.filter(b => minAri <= 0 || b.ariYears >= minAri);
         labelText = `Showing ARI >= ${minAri.toFixed(1)} yr (${list.length}/${STATE.basins.length} HUCs)`;
       }
       document.getElementById('lblBasinFilter').textContent = labelText;
@@ -7036,7 +7129,7 @@
 
       const trendHist = STATE.basinTrendHistory[b.id] || [];
       const trendText = trendHist.length > 1
-        ? trendHist.slice(-5).map(t => `${t.int} ${t.ratio.toFixed(0)}%`).join(' → ')
+        ? trendHist.slice(-5).map(t => `${t.int} ${fx(t.ratio, 0)}%`).join(' → ')
         : `Baseline ${STATE.interval} ${fx(b.ratio, 0)}%`;
 
       const streak = b.exceedStreak || 0;
@@ -7086,7 +7179,7 @@
             <div><div style="font-size:8.5px;color:#93c5fd;">Ratio / Diff</div><div style="font-size:11px;font-weight:900;color:#38bdf8;">${fx(b.ratio, 1)}% <span style="font-size:9.5px;color:#cbd5e1;">(${b.diff >= 0 ? '+' : ''}${fx(b.diff, 2)}")</span></div></div>
           </div>
           <div style="font-size:9.5px;color:#fde047;font-family:Consolas,monospace;margin-bottom:5px;">
-            Est. Basin ARI: <b>${(b.ariYears || 0).toFixed(1)} yr</b> • AEP: <b>${(b.aepPct || 0).toFixed(1)}%</b> (Atlas 14 proxy)
+            Basin ARI: <b>${fmtAri(b.ariYears)}</b>${b.aepPct >= 0 ? ` • AEP: <b>${b.aepPct.toFixed(1)}%</b>` : ''} (NOAA Atlas 14)
           </div>
 
           <table style="width:100%;border-collapse:collapse;font-family:Consolas,monospace;font-size:10px;background:#041220;border:1px solid #1b446c;border-radius:4px;overflow:hidden;">
@@ -7219,7 +7312,7 @@
                 : (STATE.basinPlotType === 'FFG'
                   ? `FFG: ${fx(b.activeFfg, 2)}" (QPE ${b.activeQpe.toFixed(2)}")`
                   : (STATE.basinPlotType === 'ARI'
-                    ? `ARI: ${(b.ariYears || 0).toFixed(1)} yr (AEP ${(b.aepPct || 0).toFixed(1)}%)`
+                    ? `ARI: ${fmtAri(b.ariYears)}${b.aepPct >= 0 ? ` (AEP ${b.aepPct.toFixed(1)}%)` : ''}`
                     : `Ratio: ${fx(b.ratio, 1)}% (${b.activeQpe.toFixed(2)}" / ${fx(b.activeFfg, 2)}") • MaxR: ${fx(b.maxRatio || b.ratio, 0)}% (${b.maxRatioInt || STATE.interval})`)));
             poly.bindTooltip(`<b>${b.name}</b><br>${metricSummary}`, {
               sticky: true,
@@ -7339,7 +7432,7 @@
         if (col === 'qpe')  { va = a.activeQpe; vb = b.activeQpe; }
         if (col === 'ffg')  { va = a.activeFfg; vb = b.activeFfg; }
         if (col === 'diff') { va = a.diff;      vb = b.diff; }
-        if (col === 'ari')  { va = a.ariYears || 0; vb = b.ariYears || 0; }
+        if (col === 'ari')  { va = a.ariYears; vb = b.ariYears; }
         if (col === 'maxr') { va = a.maxRatio || 0; vb = b.maxRatio || 0; }
         if (Number.isNaN(va)) va = -1e9; if (Number.isNaN(vb)) vb = -1e9;
         return asc ? (va - vb) : (vb - va);
@@ -7348,7 +7441,7 @@
       const rowsHtml = list.slice(0, 350).map(b => {
         const rSt = getRatioStyle(b.ratio);
         const dSt = getDiffStyle(b.diff);
-        const aSt = getAriStyle(b.ariYears || 0);
+        const aSt = getAriStyle(b.ariYears);
         const qHex = getQpeHex(b.activeQpe);
         const qBg = qHex === 'transparent' ? '#102840' : qHex;
         const qFg = (b.activeQpe >= 8.0 || (b.activeQpe >= 2.5 && b.activeQpe < 4.0) || (b.activeQpe >= 0.25 && b.activeQpe < 0.50) || (b.activeQpe >= 0.75 && b.activeQpe < 1.00)) ? '#000' : '#fff';
@@ -7359,7 +7452,7 @@
             <td style="background:#0f2942;color:#bae6fd;">${fx(b.activeFfg, 2)}</td>
             <td style="background:${rSt.hex};color:${rSt.text};font-weight:800;">${fx(b.ratio, 1)}%</td>
             <td style="background:${dSt.hex};color:${dSt.text};font-weight:800;">${b.diff >= 0 ? '+' : ''}${fx(b.diff, 2)}</td>
-            <td style="background:${aSt.hex};color:${aSt.text};font-weight:800;">${(b.ariYears || 0).toFixed(1)}y</td>
+            <td style="background:${aSt.hex};color:${aSt.text};font-weight:800;">${fmtAri(b.ariYears)}</td>
             <td style="background:${getRatioStyle(b.maxRatio || b.ratio).hex};color:${getRatioStyle(b.maxRatio || b.ratio).text};font-weight:900;" title="Peak ${b.maxRatioInt || STATE.interval}">${fx(b.maxRatio || b.ratio, 0)}%</td>
           </tr>
         `;
