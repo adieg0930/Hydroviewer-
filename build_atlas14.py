@@ -27,7 +27,9 @@ def get(url):
 
 def read_grid(blob):
     z = zipfile.ZipFile(io.BytesIO(blob))
-    name = next(n for n in z.namelist() if n.lower().endswith(".asc"))
+    name = max((i for i in z.infolist() if not i.filename.lower().endswith((".xml", ".prj", ".pdf"))),
+               key=lambda i: i.file_size).filename   # the grid is .asc or .txt
+    print("  reading", name, flush=True)
     f = io.TextIOWrapper(z.open(name), "ascii", errors="ignore")
     head = {}
     while True:

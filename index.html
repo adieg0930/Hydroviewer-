@@ -4092,73 +4092,6 @@
     // =========================================================================
     // CORS-SAFE NOAA ARCGIS REST RASTER DECODER FOR LIVE MRMS QPE & RFC GRIDDED FFG
     // =========================================================================
-    async function decodeNoaaRasterToGrid(exportUrl, legendMap) {
-      const out = new Float32Array(GRID_W * GRID_H);
-      try {
-        const img = new Image();
-        img.crossOrigin = 'Anonymous';
-        await new Promise((res, rej) => {
-          const t = setTimeout(() => rej(new Error('Image timeout')), 10000);
-          img.onload = () => { clearTimeout(t); res(); };
-          img.onerror = (e) => { clearTimeout(t); rej(e); };
-          img.src = exportUrl;
-        });
-
-        const cvs = document.createElement('canvas');
-        cvs.width = GRID_W;
-        cvs.height = GRID_H;
-        const ctx = cvs.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(img, 0, 0, GRID_W, GRID_H);
-        const data = ctx.getImageData(0, 0, GRID_W, GRID_H).data;
-
-        // Piecewise-linear RGB segment projection recovers continuous rainfall values instead of quantized steps
-        for (let i = 0; i < GRID_W * GRID_H; i++) {
-          const a = data[i * 4 + 3];
-          if (a < 25) continue;
-          const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
-          if (r > 246 && g > 246 && b > 246) continue;
-
-          let bestVal = 0, bestDist = 2200;
-          for (let k = 0; k < legendMap.length - 1; k++) {
-            const A = legendMap[k], B = legendMap[k + 1];
-            const ux = B.r - A.r, uy = B.g - A.g, uz = B.b - A.b;
-            const len2 = ux * ux + uy * uy + uz * uz;
-            let t = 0;
-            if (len2 > 0) {
-              t = ((r - A.r) * ux + (g - A.g) * uy + (b - A.b) * uz) / len2;
-              if (t < 0) t = 0;
-              else if (t > 1) t = 1;
-            }
-            const dx = r - (A.r + t * ux);
-            const dy = g - (A.g + t * uy);
-            const dz = b - (A.b + t * uz);
-            const d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 < bestDist) {
-              bestDist = d2;
-              bestVal = A.val + t * (B.val - A.val);
-            }
-          }
-          out[i] = bestVal;
-        }
-        return { ok: true, grid: out };
-      } catch (e) {
-        return { ok: false, grid: out };
-      }
-    }
-
-    // Continuous RGB curve stops for NOAA MRMS & IEM QPE exports (projects cleanly onto continuous inches)
-    const NOAA_QPE_RGB_LUT = [
-      { r: 195, g: 235, b: 245, val: 0.01 }, { r: 156, g: 220, b: 235, val: 0.04 },
-      { r: 103, g: 232, b: 249, val: 0.08 }, { r:   4, g: 233, b: 231, val: 0.12 },
-      { r:   1, g: 159, b: 244, val: 0.22 }, { r:   3, g:   0, b: 244, val: 0.38 },
-      { r:   2, g: 253, b:   2, val: 0.55 }, { r:   1, g: 197, b:   1, val: 0.80 },
-      { r:   0, g: 142, b:   0, val: 1.10 }, { r: 253, g: 248, b:   2, val: 1.55 },
-      { r: 229, g: 188, b:   0, val: 2.10 }, { r: 253, g: 149, b:   0, val: 2.65 },
-      { r: 253, g:   0, b:   0, val: 3.35 }, { r: 212, g:   0, b:   0, val: 4.35 },
-      { r: 188, g:   0, b:   0, val: 5.50 }, { r: 248, g:   0, b: 253, val: 7.00 },
-      { r: 152, g:  84, b: 198, val: 8.00 }
-    ];
-
     // Exact colors from the NOAA gridded FFG legend. val = middle of each color's range (inches).
     const NOAA_FFG_RGB_LUT = [
       { r: 255, g: 255, b: 255, val: 0.15 }, { r: 255, g:   0, b:   0, val: 0.375 },
@@ -4713,28 +4646,22 @@
       }
 
       async findLatestKey(product = 'RadarOnly_QPE_03H_00.00', endMs = Date.now()) {
+        const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        const target = stampOf(endMs);
         for (let dayOffset = 0; dayOffset < 2; dayOffset++) {
-          const yyyymmdd = new Date(endMs - dayOffset * 86400000)
-            .toISOString()
-            .slice(0, 10)
-            .replace(/-/g, '');
-          const prefix = 'CONUS/' + product + '/' + yyyymmdd + '/';
-          const listUrl = this.bucketUrl + '?list-type=2&prefix=' + encodeURIComponent(prefix) + '&max-keys=500';
+          const dayStart = Math.floor(endMs / 86400000 - dayOffset) * 86400000;
+          const day = stampOf(dayStart).slice(0, 8);
+          const prefix = 'CONUS/' + product + '/' + day + '/';
+          const after = prefix + 'MRMS_' + product + '_' + stampOf(Math.min(endMs, dayStart + 86400000) - 4 * 3600000);
+          const listUrl = this.bucketUrl + '?list-type=2&prefix=' + encodeURIComponent(prefix) + '&start-after=' + encodeURIComponent(after);
           const res = await fetchWithTimeout(this.proxiedUrl(listUrl), {}, 8500);
           if (!res.ok) continue;
           const xml = new DOMParser().parseFromString(await res.text(), 'application/xml');
           const keys = Array.from(xml.getElementsByTagName('Key'))
             .map((node) => node.textContent)
-            .filter((k) => k && k.endsWith('.grib2.gz'))
+            .filter((k) => k && k.endsWith('.grib2.gz') && (k.match(/\d{8}-\d{6}/)?.[0] || '') <= target)
             .sort();
-          if (keys.length) {
-            const targetStamp = new Date(endMs).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-            const eligible = keys.filter((k) => {
-              const m = k.match(/(\d{8}-\d{6})/);
-              return !m || m[1] <= targetStamp + '99';
-            });
-            return (eligible.length ? eligible : keys)[(eligible.length ? eligible : keys).length - 1];
-          }
+          if (keys.length) return keys[keys.length - 1];
         }
         throw new Error('No recent S3 GRIB2.GZ key found for ' + product);
       }
@@ -4798,128 +4725,6 @@
 
     const MRMS_CLIENT = new MrmsQpeClient();
 
-    async function fetchS3MrmsRadarOnlyGrib2(hours, endMs) {
-      const hhTag = hours <= 1.2 ? '01H' : (hours <= 3.2 ? '03H' : (hours <= 6.2 ? '06H' : (hours <= 12.5 ? '12H' : '24H')));
-      const prodFolder = `RadarOnly_QPE_${hhTag}_00.00`;
-
-      // Primary path: MrmsQpeClient Web Worker (DecompressionStream gzip/deflate + PNG Paeth unfilter + flipY: true)
-      if (MRMS_CLIENT.worker) {
-        try {
-          const decoded = await MRMS_CLIENT.fetchAndDecode(prodFolder, endMs || Date.now());
-          const countBands = (g) => {
-            if (!g) return { n: 0, m: 0, s: 0, minY: -1, maxY: -1 };
-            const third = Math.floor(GRID_H / 3);
-            let n = 0, m = 0, s = 0, minY = GRID_H, maxY = -1;
-            for (let i = 0; i < g.length; i++) {
-              if (g[i] >= 0.01) {
-                const y = Math.floor(i / GRID_W);
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
-                if (y < third) n++;
-                else if (y < third * 2) m++;
-                else s++;
-              }
-            }
-            return { n, m, s, minY: maxY >= 0 ? minY : -1, maxY };
-          };
-          const isEdgeClamped = (b) => {
-            if (!b) return false;
-            const southClamp = b.n === 0 && b.m === 0 && b.s > 100;
-            const northClamp = b.m === 0 && b.s === 0 && b.n > 100;
-            return southClamp || northClamp;
-          };
-          let hasMidRadar = false;
-          const thirdRows = Math.floor(GRID_H / 3);
-          for (let i = thirdRows * GRID_W; i < thirdRows * 2 * GRID_W; i++) {
-            if (STATE.grids.Legacy[i] >= 0.02 || STATE.grids.DualPol[i] >= 0.02) { hasMidRadar = true; break; }
-          }
-          let flipUsed = true;
-          let grid = MRMS_CLIENT.cropToRegionalGrid(decoded, { flipY: true });
-          const bands0 = countBands(grid);
-          if (isEdgeClamped(bands0) && hasMidRadar) {
-            const altGrid = MRMS_CLIENT.cropToRegionalGrid(decoded, { flipY: false });
-            const bandsAlt = countBands(altGrid);
-            if (bandsAlt && (!isEdgeClamped(bandsAlt) || bandsAlt.m > bands0.m)) {
-              grid = altGrid;
-              flipUsed = false;
-            }
-          }
-          if (grid) {
-            const tm = decoded.key.match(/(\d{8})-(\d{6})/);
-            const stamp = tm ? `${tm[2].slice(0, 2)}:${tm[2].slice(2, 4)}Z` : 'S3';
-            const finalBands = countBands(grid);
-            const clamped = isEdgeClamped(finalBands) && hasMidRadar;
-            const clampTag = clamped ? (finalBands.n > 0 ? ' [N-CLAMP]' : ' [S-CLAMP]') : '';
-            const flipTag = flipUsed ? '' : ' flipY=false';
-            const metaNorm = decoded.meta || normalizeGridMeta(decoded.grid || {});
-            const meta = {
-              key: decoded.key,
-              flipY: flipUsed,
-              clamped,
-              bands: finalBands,
-              latAscending: metaNorm.latAscending,
-              lat1: decoded.grid?.lat1,
-              lat2: decoded.grid?.lat2
-            };
-            if (!clamped || hhTag !== '01H') {
-              return { ok: true, grid, meta, src: `MRMS RadarOnly ${hhTag} (${stamp} Worker${flipTag}${clampTag})` };
-            }
-          }
-        } catch (e) {
-          // Fall through to legacy S3 GRIB2 decoder
-        }
-      }
-
-      const pad2 = n => String(n).padStart(2, '0');
-
-      // Check endMs date folder (and previous UTC day if near 00Z)
-      const candidateDates = [new Date(endMs), new Date(endMs - 7200000)];
-      const dateStrs = [...new Set(candidateDates.map(d => `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}`))];
-
-      const matches = [];
-      for (const ds of dateStrs) {
-        try {
-          const dEnd = new Date(endMs);
-          const hrPrefix = ds === `${dEnd.getUTCFullYear()}${pad2(dEnd.getUTCMonth() + 1)}${pad2(dEnd.getUTCDate())}`
-            ? `CONUS/${prodFolder}/${ds}/MRMS_${prodFolder}_${ds}-${Math.floor(dEnd.getUTCHours() / 10)}`
-            : `CONUS/${prodFolder}/${ds}/MRMS_${prodFolder}_${ds}-2`;
-          const listUrl = `https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=${encodeURIComponent(hrPrefix)}`;
-          let resp = await fetchWithTimeout(listUrl, {}, 8000);
-          let xml = resp.ok ? await resp.text() : '';
-          if (!xml.includes('<Key>')) {
-            const broadUrl = `https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=${encodeURIComponent(`CONUS/${prodFolder}/${ds}/`)}`;
-            resp = await fetchWithTimeout(broadUrl, {}, 8000);
-            xml = resp.ok ? await resp.text() : '';
-          }
-          const re = /<Key>([^<]+\.grib2\.gz)<\/Key>/g;
-          let m;
-          while ((m = re.exec(xml)) !== null) {
-            const key = m[1];
-            const tm = key.match(/(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/);
-            if (!tm) continue;
-            const ep = Date.UTC(+tm[1], +tm[2] - 1, +tm[3], +tm[4], +tm[5], +tm[6]);
-            if (ep <= endMs + 180000 && ep >= endMs - 7200000) {
-              matches.push({ key, ep, stamp: `${tm[4]}:${tm[5]}Z` });
-            }
-          }
-        } catch (e) {}
-      }
-
-      if (!matches.length) return null;
-      matches.sort((a, b) => b.ep - a.ep);
-      const chosen = matches[0];
-      try {
-        const gResp = await fetchWithTimeout(`https://noaa-mrms-pds.s3.amazonaws.com/${chosen.key}`, {}, 14000);
-        if (!gResp.ok) return null;
-        const grid = decodeMrmsGrib2ToRegionalGrid(new Uint8Array(await gResp.arrayBuffer()));
-        if (grid) return { ok: true, grid, src: `MRMS RadarOnly ${hhTag} (${chosen.stamp} S3)` };
-      } catch (e) {}
-      return null;
-    }
-
-    let MRMS_CATALOG_CACHE = { ts: 0, items: [] };
-    let RFC_QPE_LEGEND_CACHE = null;
-
     function ciAttr(obj, key) {
       if (!obj) return undefined;
       if (obj[key] !== undefined) return obj[key];
@@ -4930,137 +4735,46 @@
       return found ? obj[found] : undefined;
     }
 
-    async function fetchExactNoaaMrmsFloatGrid(hours, bboxStr, endMs) {
-      const targetHr = hours <= 1.2 ? 1 : (hours <= 3.2 ? 3 : (hours <= 6.2 ? 6 : (hours <= 12.5 ? 12 : 24)));
-
-      // 1. Live Mode Fast Path: Official NOAA obs/mrms_qpe/ImageServer (server-cropped F32 GeoTIFF in millimeters -> / 25.4 to inches)
-      // Explicitly lock onto Radar-Only QPE (qpe_01h..qpe_24h, excluding gauge-adjusted multisensor/pass1/pass2)
-      if (!STATE.archiveMode) {
-        try {
-          if (Date.now() - MRMS_CATALOG_CACHE.ts > 180000 || !MRMS_CATALOG_CACHE.items.length) {
-            let qJson = null;
-            const orderedUrl = 'https://mapservices.weather.noaa.gov/raster/rest/services/obs/mrms_qpe/ImageServer/query?where=category%3D1&orderByFields=idp_validendtime+DESC&resultRecordCount=250&outFields=*&returnGeometry=false&f=json';
-            const qResp = await fetchWithTimeout(orderedUrl, {}, 8000).catch(() => null);
-            qJson = await safeJson(qResp);
-            if (!qJson || !Array.isArray(qJson.features) || !qJson.features.length) {
-              const plainUrl = 'https://mapservices.weather.noaa.gov/raster/rest/services/obs/mrms_qpe/ImageServer/query?where=category%3D1&outFields=*&returnGeometry=false&f=json';
-              const pResp = await fetchWithTimeout(plainUrl, {}, 8000).catch(() => null);
-              qJson = await safeJson(pResp);
-            }
-            if (qJson && Array.isArray(qJson.features)) {
-              MRMS_CATALOG_CACHE = { ts: Date.now(), items: qJson.features.map(f => f.attributes || {}) };
-            }
-          }
-
-          const hrRegex = new RegExp(`(?:^|[_a-z])0?${targetHr}h(?:r|_|$)`, 'i');
-          const allHourMatches = MRMS_CATALOG_CACHE.items.filter(a => {
-            const sub = String(ciAttr(a, 'idp_subset') || '');
-            const nm  = String(ciAttr(a, 'name') || '');
-            return hrRegex.test(sub) || hrRegex.test(nm);
-          });
-
-          const radarOnlyMatches = allHourMatches.filter(a => {
-            const tag = `${ciAttr(a, 'idp_subset') || ''} ${ciAttr(a, 'name') || ''}`;
-            return !/multisensor|pass1|pass2|gauge/i.test(tag);
-          });
-
-          const pool = (radarOnlyMatches.length > 0 ? radarOnlyMatches : allHourMatches).sort((a, b) =>
-            (Number(ciAttr(b, 'idp_validendtime')) || 0) - (Number(ciAttr(a, 'idp_validendtime')) || 0)
-          );
-
-          if (pool.length > 0) {
-            const best = pool[0];
-            const oid = ciAttr(best, 'objectid');
-            const validEpoch = Number(ciAttr(best, 'idp_validendtime'));
-            const validStr = validEpoch > 1e11 ? new Date(validEpoch).toISOString().slice(11, 16) + 'Z' : `${targetHr}HR`;
-            const isRadarOnly = radarOnlyMatches.length > 0;
-
-            if (oid != null) {
-              const mosaicRule = JSON.stringify({ mosaicMethod: 'esriMosaicLockRaster', lockRasterIds: [Number(oid)] });
-              const tiffUrl = `https://mapservices.weather.noaa.gov/raster/rest/services/obs/mrms_qpe/ImageServer/exportImage?bbox=${bboxStr}&bboxSR=4326&imageSR=4326&size=${GRID_W},${GRID_H}&format=tiff&pixelType=F32&compression=NONE&interpolation=RSP_BilinearInterpolation&mosaicRule=${encodeURIComponent(mosaicRule)}&f=image`;
-              const tResp = await fetchWithTimeout(tiffUrl, {}, 10000).catch(() => null);
-              if (tResp && tResp.ok) {
-                // NOAA's obs/mrms_qpe/ImageServer F32 pixel values are in millimeters (15.24 mm / 25.4 = 0.60 inches)
-                const parsed = parseFloat32GeoTiffToInches(await tResp.arrayBuffer(), true);
-                if (parsed && parsed.some(v => v >= 0.01)) {
-                  // North-band sanity guard: if MRMS has south/mid wet cells but zero north wet cells while radar has north echo,
-                  // invalidate catalog cache so the next refresh pulls a fresh mosaic instead of sticking to a partial tile.
-                  const third = Math.floor(GRID_H / 3);
-                  let nWet = 0, sWet = 0;
-                  for (let idx = 0; idx < parsed.length; idx++) {
-                    if (parsed[idx] >= 0.01) {
-                      if (Math.floor(idx / GRID_W) < third) nWet++;
-                      else sWet++;
-                    }
-                  }
-                  let rNorthWet = 0;
-                  for (let idx = 0; idx < third * GRID_W; idx++) {
-                    if (STATE.grids.HPE[idx] >= 0.02 || STATE.grids.DualPol[idx] >= 0.02) rNorthWet++;
-                  }
-                  let mMidWet = 0;
-                  for (let idx = third * GRID_W; idx < third * 2 * GRID_W; idx++) {
-                    if (parsed[idx] >= 0.01) mMidWet++;
-                  }
-                  if (nWet === 0 && mMidWet === 0 && sWet > 100) {
-                    MRMS_CATALOG_CACHE.ts = 0;
-                  } else {
-                    return { ok: true, grid: parsed, src: `MRMS ${isRadarOnly ? 'RadarOnly' : 'QPE'} ${targetHr}H (${validStr})` };
-                  }
-                }
-              }
-
-              // Fallback 1b: NOAA obs/mrms_qpe/ImageServer PNG32 visual export decoded via RGB LUT
-              const pngUrl = `https://mapservices.weather.noaa.gov/raster/rest/services/obs/mrms_qpe/ImageServer/exportImage?bbox=${bboxStr}&bboxSR=4326&imageSR=4326&size=${GRID_W},${GRID_H}&format=png32&transparent=true&mosaicRule=${encodeURIComponent(mosaicRule)}&f=image`;
-              const pngRes = await decodeNoaaRasterToGrid(pngUrl, NOAA_QPE_RGB_LUT);
-              if (pngRes.ok && pngRes.grid.some(v => v >= 0.01)) {
-                const third = Math.floor(GRID_H / 3);
-                let nW = 0, mW = 0, sW = 0;
-                for (let idx = 0; idx < pngRes.grid.length; idx++) {
-                  if (pngRes.grid[idx] >= 0.01) {
-                    const y = Math.floor(idx / GRID_W);
-                    if (y < third) nW++; else if (y < third * 2) mW++; else sW++;
-                  }
-                }
-                if (!(nW === 0 && mW === 0 && sW > 100)) {
-                  return { ok: true, grid: pngRes.grid, src: `MRMS ${isRadarOnly ? 'RadarOnly' : 'QPE'} ${targetHr}H (${validStr} PNG)` };
-                }
-              }
-            }
-          }
-        } catch (e) {}
-      }
-
-      // 2. Direct AWS S3 noaa-mrms-pds RadarOnly_QPE GRIB2 (.grib2.gz) — authoritative for BOTH Live Fallback AND Historical Archive Mode!
-      const s3Grib = await fetchS3MrmsRadarOnlyGrib2(targetHr, endMs || Date.now());
-      if (s3Grib && s3Grib.ok) return s3Grib;
-
-      // 3. Final Fallback (and 12z-12z): Official NOAA obs/rfc_qpe/MapServer exact hourly sublayers
+    // MRMS radar-only rain from NOAA's public files. Each window has its own product.
+    // Returns no data (never a substitute) if the right file is missing or old.
+    async function fetchMrmsGrid(hours, endMs, since12z = false) {
+      const end = endMs || Date.now();
+      const read = async (product, atMs, maxAgeMin) => {
+        const d = await MRMS_CLIENT.fetchAndDecode(product, atMs);
+        const m = d.key.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/);
+        const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        if (atMs - t > maxAgeMin * 60000) throw new Error(`${product} is out of date`);
+        return { t, key: d.key, grid: MRMS_CLIENT.cropToRegionalGrid(d) || new Float32Array(GRID_W * GRID_H) };
+      };
+      const hhmm = t => new Date(t).toISOString().slice(11, 16) + 'Z';
+      let tag = '';
       try {
-        const rfcLayer = STATE.interval === '12z-12z' ? 4
-          : (hours <= 1.2 ? 8 : (hours <= 3.2 ? 16 : (hours <= 6.2 ? 20 : (hours <= 12.5 ? 24 : 28))));
-
-        if (!RFC_QPE_LEGEND_CACHE) {
-          const lResp = await fetchWithTimeout('https://mapservices.weather.noaa.gov/raster/rest/services/obs/rfc_qpe/MapServer/legend?f=json', {}, 8000).catch(() => null);
-          RFC_QPE_LEGEND_CACHE = await safeJson(lResp);
+        if (!MRMS_CLIENT.worker) throw new Error('This browser cannot unpack MRMS files');
+        let f;
+        if (since12z) {
+          tag = 'since 12Z';
+          const d = new Date(end);
+          let z12 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 12);
+          if (end <= z12) z12 -= 86400000;
+          f = await read('RadarOnly_QPE_Since12Z_00.00', end, 100);
+          if (f.t <= z12) throw new Error('No since-12Z file yet for this period');
+        } else if (hours <= 0.55) {
+          tag = hours <= 0.3 ? '15M' : '30M';
+          f = await read('RadarOnly_QPE_15M_00.00', end, 35);
+          if (tag === '30M') { // two back-to-back 15 minute files
+            const prev = await read('RadarOnly_QPE_15M_00.00', f.t - 900000, 1);
+            for (let i = 0; i < f.grid.length; i++) f.grid[i] += prev.grid[i];
+          }
+        } else {
+          tag = hours <= 1.2 ? '01H' : (hours <= 3.2 ? '03H' : (hours <= 6.2 ? '06H' : (hours <= 12.5 ? '12H' : '24H')));
+          f = await read(`RadarOnly_QPE_${tag}_00.00`, end, tag === '01H' ? 30 : 100);
         }
-
-        const rfcUrl = `https://mapservices.weather.noaa.gov/raster/rest/services/obs/rfc_qpe/MapServer/export?bbox=${bboxStr}&bboxSR=4326&layers=show:${rfcLayer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
-        const rfcRes = await decodeNoaaRasterToGrid(rfcUrl, NOAA_QPE_RGB_LUT);
-        if (rfcRes.ok) return { ok: true, grid: rfcRes.grid, src: `RFC QPE (${STATE.interval})` };
-      } catch (e) {}
-
-      // 4. Last-resort IEM MRMS QPE WMS PNG export so the MRMS layer never appears completely empty
-      try {
-        const iemLayer = targetHr <= 1 ? 'mrms_p1h' : (targetHr <= 3 ? 'mrms_p3h' : (targetHr <= 6 ? 'mrms_p6h' : (targetHr <= 12 ? 'mrms_p12h' : 'mrms_p24h')));
-        const iemUrl = `https://mesonet.agron.iastate.edu/cgi-bin/wms/us/mrms.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=${iemLayer}&STYLES=&SRS=EPSG:4326&BBOX=${bboxStr}&WIDTH=${GRID_W}&HEIGHT=${GRID_H}&FORMAT=image/png&TRANSPARENT=true`;
-        const iemRes = await decodeNoaaRasterToGrid(iemUrl, NOAA_QPE_RGB_LUT);
-        if (iemRes.ok && iemRes.grid.some(v => v >= 0.01)) return { ok: true, grid: iemRes.grid, src: `IEM MRMS ${iemLayer.toUpperCase()}` };
-      } catch (e) {}
-
-      // No source reachable: report no data rather than inventing a field
-      return { ok: false, grid: new Float32Array(GRID_W * GRID_H), src: 'MRMS NO DATA' };
+        return { ok: true, grid: f.grid, meta: { key: f.key }, src: `MRMS ${tag} (${hhmm(f.t)})` };
+      } catch (e) {
+        console.warn('MRMS:', e.message);
+        return { ok: false, grid: new Float32Array(GRID_W * GRID_H), src: `MRMS ${tag} NO DATA` };
+      }
     }
-
 
     // =========================================================================
     // BROWSER-SIDE NEXRAD LEVEL-II S3 DISCOVERY & DUAL-POL / LEGACY ESTIMATOR
@@ -5447,6 +5161,22 @@
       return { ok: false, vols: summary };
     }
 
+    // MRMS counts as a source only when real data for this window loaded
+    function applyMrms(res) {
+      STATE.mrmsOk = res.ok;
+      STATE.mrmsMeta = res.meta || null;
+      STATE.grids.MRMS.set(res.grid);
+      const btn = document.querySelector('[data-src="MRMS"]');
+      btn.disabled = !res.ok;
+      btn.style.opacity = res.ok ? '' : '0.4';
+      btn.title = res.ok ? res.src : 'No MRMS data for this window';
+      if (!res.ok && STATE.basinSource === 'MRMS') document.querySelector('[data-src="WorstCase"]').click();
+    }
+
+    function usableSources() {
+      return STATE.mrmsOk === false ? PRIMARY_SOURCES.filter(x => x !== 'MRMS') : PRIMARY_SOURCES;
+    }
+
     async function fetchLiveMrmsAndFfgGrids(hours, s3Succeeded, endMs, startMs = (endMs - hours * 3600000), jobId = STATE.jobCounter) {
       const bboxStr = `${GRID_BBOX.xmin},${GRID_BBOX.ymin},${GRID_BBOX.xmax},${GRID_BBOX.ymax}`;
       const ffgGrid = STATE.grids.FFG;
@@ -5454,17 +5184,9 @@
 
       if (STATE.archiveMode) {
         setDiag('diagMrms', `Archive MRMS RadarOnly (${STATE.interval}): Fetching S3...`, 'busy');
-        const archMrms = await fetchS3MrmsRadarOnlyGrib2(hours, endMs || Date.parse(STATE.archiveIso));
-        STATE.mrmsMeta = archMrms?.meta || null;
-        if (archMrms && archMrms.ok) {
-          STATE.grids.MRMS.set(archMrms.grid);
-          setDiag('diagMrms', `${archMrms.src} (no FFG in archive)`, 'warn');
-        } else {
-          for (let i = 0; i < GRID_W * GRID_H; i++) {
-            STATE.grids.MRMS[i] = +(STATE.grids.HPE[i] * 0.72 + STATE.grids.Legacy[i] * 0.28).toFixed(3);
-          }
-          setDiag('diagMrms', 'Archive: S3 QPE only (no FFG)', 'warn');
-        }
+        const arch = await fetchMrmsGrid(hours, endMs || Date.parse(STATE.archiveIso), STATE.interval === '12z-12z');
+        applyMrms(arch);
+        setDiag('diagMrms', `${arch.src} (no FFG in archive)`, 'warn');
         return;
       }
 
@@ -5474,16 +5196,11 @@
       const ffgLayer = hours <= 1.2 ? 3 : (hours <= 3.2 ? 7 : (hours <= 6.2 ? 11 : (hours <= 12.5 ? 15 : 19)));
 
       const [mrmsRes, ffgRes] = await Promise.all([
-        STATE.interval === '12z-12z' ? fetchExactNoaaMrmsFloatGrid(25, bboxStr, endMs) : fetchExactNoaaMrmsFloatGrid(hours, bboxStr, endMs),
+        fetchMrmsGrid(hours, endMs, STATE.interval === '12z-12z'),
         loadFfgGrid(ffgLayer, bboxStr)
       ]);
 
-      STATE.mrmsMeta = mrmsRes.meta || null;
-      if (mrmsRes.ok) {
-        STATE.grids.MRMS.set(mrmsRes.grid);
-      } else {
-        STATE.grids.MRMS.set(STATE.grids.HPE);
-      }
+      applyMrms(mrmsRes);
       if (STATE.strictRdaMask) {
         const rdaMaskIn = buildEnabledRdaMask();
         const gLgIn = STATE.grids.Legacy;
@@ -5507,7 +5224,7 @@
         setDiag('diagS3', 'L3 S3: NO RADAR DATA', 'warn');
       }
 
-      const mrmsLabel = hours <= 0.55 ? `${mrmsRes.src} (01H-ref)` : mrmsRes.src;
+      const mrmsLabel = mrmsRes.src;
       const ffgLabel = !ffgRes.ok ? 'NO FFG' : (ffgRes.cached ? `FFG (saved ${new Date(ffgRes.at).toISOString().slice(11, 16)}Z)` : 'FFG');
       setDiag('diagMrms', `${mrmsLabel} + ${ffgLabel}`, mrmsRes.ok && ffgRes.ok && !ffgRes.cached ? 'ok' : 'warn');
       if (!ffgRes.ok) showToast('FLASH FLOOD GUIDANCE UNAVAILABLE: ratios and differences show n/a. Do not read this as below FFG.');
@@ -6638,6 +6355,7 @@
         STATE.grids.BIASHPE[i] = +(hVal * (rk ? biasByRadar[rk].mfb : 1)).toFixed(3);
       }
 
+      const use = usableSources();
       // Evaluate gauge MAE across all 5 primary FFMP sources (excluding gross sensor errors)
       for (let i = 0; i < STATE.gauges.length; i++) {
         const g = STATE.gauges[i];
@@ -6645,7 +6363,7 @@
         const refMax = Math.max(sampleGridAtLatLon(STATE.grids.MRMS, g.lat, g.lon), sampleGridAtLatLon(STATE.grids.HPE, g.lat, g.lon));
         if (g.val > Math.max(2.0, refMax * 4.0 + 1.0)) continue;
         if (wetPairs >= 2 && Math.max(g.val, refMax) < 0.02) continue;
-        PRIMARY_SOURCES.forEach(src => {
+        use.forEach(src => {
           const rv = sampleGridAtLatLon(STATE.grids[src], g.lat, g.lon);
           errSums[src] += Math.abs(g.val - rv);
         });
@@ -6653,7 +6371,7 @@
       }
 
       if (nEval > 0) {
-        PRIMARY_SOURCES.forEach(src => {
+        use.forEach(src => {
           STATE.sourceBiases[src] = Math.max(0.015, +(errSums[src] / nEval).toFixed(3));
         });
       }
@@ -6661,7 +6379,7 @@
       // Rank TopPerformer (green outline) & WorstPerformer (red outline) + Inverse-Bias SmartBlend weights
       let bestSrc = 'BIASHPE', worstSrc = 'Legacy';
       let minErr = Infinity, maxErr = -Infinity, invSum = 0;
-      PRIMARY_SOURCES.forEach(src => {
+      use.forEach(src => {
         const e = STATE.sourceBiases[src];
         if (e < minErr) { minErr = e; bestSrc = src; }
         if (e > maxErr) { maxErr = e; worstSrc = src; }
@@ -6669,7 +6387,8 @@
       });
       STATE.topPerformer = bestSrc;
       STATE.worstPerformer = worstSrc;
-      PRIMARY_SOURCES.forEach(src => {
+      STATE.smartWeights.MRMS = 0;
+      use.forEach(src => {
         STATE.smartWeights[src] = (1.0 / Math.max(0.015, STATE.sourceBiases[src])) / invSum;
       });
 
@@ -6683,16 +6402,17 @@
       // Update Bias & SmartBlend Telemetry Ribbon
       document.getElementById('lblBiasSummary').textContent =
         `Gauge-vs-Radar MAE (${nEval} sites): ` +
-        (nEval === 0 ? 'no gauge comparison' : PRIMARY_SOURCES.map(s => `${s}${s === bestSrc ? '★' : ''} ±${STATE.sourceBiases[s].toFixed(2)}"`).join(' | '));
+        (nEval === 0 ? 'no gauge comparison' : use.map(s => `${s}${s === bestSrc ? '★' : ''} ±${STATE.sourceBiases[s].toFixed(2)}"`).join(' | '));
       document.getElementById('lblSmartWeights').textContent =
         `SmartBlend Weights: ` +
-        PRIMARY_SOURCES.map(s => `${s} ${(STATE.smartWeights[s] * 100).toFixed(1)}%`).join(' • ');
+        use.map(s => `${s} ${(STATE.smartWeights[s] * 100).toFixed(1)}%`).join(' • ');
 
       // 2. Build 5 Derived Blended Grids (TopPerf, WorstCase, BestCase, AllBlend, SmartBlend)
       const gDp = STATE.grids.DualPol, gLg = STATE.grids.Legacy, gHp = STATE.grids.HPE, gBh = STATE.grids.BIASHPE, gMr = STATE.grids.MRMS;
       const gTp = STATE.grids.TopPerf, gWc = STATE.grids.WorstCase, gBc = STATE.grids.BestCase, gAb = STATE.grids.AllBlend, gSb = STATE.grids.SmartBlend;
       const gIsoBase = STATE.basinSource === 'Legacy' ? gLg : gDp;
-      const gBest = STATE.grids[bestSrc] || gMr;
+      const gBest = STATE.grids[bestSrc] || gDp;
+      const hasMr = STATE.mrmsOk !== false;
       const wDp = STATE.smartWeights.DualPol, wLg = STATE.smartWeights.Legacy, wHp = STATE.smartWeights.HPE, wBh = STATE.smartWeights.BIASHPE, wMr = STATE.smartWeights.MRMS;
 
       const isRadarIsolated = STATE.strictRdaMask && (STATE.basinSource === 'DualPol' || STATE.basinSource === 'Legacy');
@@ -6701,9 +6421,9 @@
         const v4 = isRadarIsolated ? 0 : gMr[i];
         const vIso = gIsoBase[i];
         gTp[i] = isRadarIsolated ? vIso : gBest[i];
-        gWc[i] = isRadarIsolated ? vIso : Math.max(v0, v1, v2, v3, v4);
-        gBc[i] = isRadarIsolated ? vIso : Math.min(v0, v1, v2, v3, v4);
-        gAb[i] = isRadarIsolated ? vIso : (v0 + v1 + v2 + v3 + v4) * 0.2;
+        gWc[i] = isRadarIsolated ? vIso : (hasMr ? Math.max(v0, v1, v2, v3, v4) : Math.max(v0, v1, v2, v3));
+        gBc[i] = isRadarIsolated ? vIso : (hasMr ? Math.min(v0, v1, v2, v3, v4) : Math.min(v0, v1, v2, v3));
+        gAb[i] = isRadarIsolated ? vIso : (v0 + v1 + v2 + v3 + (hasMr ? v4 : 0)) / (hasMr ? 5 : 4);
         gSb[i] = isRadarIsolated ? vIso : (v0 * wDp + v1 * wLg + v2 * wHp + v3 * wBh + v4 * wMr);
       }
 
@@ -6778,16 +6498,16 @@
         b.srcQpe.Legacy     = +coreAvg(vLg, cnt).toFixed(3);
         b.srcQpe.HPE        = +coreAvg(vHp, cnt).toFixed(3);
         b.srcQpe.BIASHPE    = +coreAvg(vBh, cnt).toFixed(3);
-        b.srcQpe.MRMS       = +coreAvg(vMr, cnt).toFixed(3);
+        b.srcQpe.MRMS       = STATE.mrmsOk === false ? NaN : +coreAvg(vMr, cnt).toFixed(3);
         b.srcQpe.MultiSensor = +coreAvg(cells.map(c => STATE.grids.MultiSensor[c]), cnt).toFixed(3);
         b.srcQpe.TopPerf    = b.srcQpe[bestSrc];
         b.srcQpe.SmartBlend = +coreAvg(vSb, cnt).toFixed(3);
-        b.srcQpe.AllBlend   = +((b.srcQpe.DualPol + b.srcQpe.Legacy + b.srcQpe.HPE + b.srcQpe.BIASHPE + b.srcQpe.MRMS) * 0.2).toFixed(3);
+        b.srcQpe.AllBlend   = +(usableSources().reduce((t, x) => t + b.srcQpe[x], 0) / usableSources().length).toFixed(3);
 
-        let hiV = -1, loV = Infinity, hiS = 'MRMS', loS = 'Legacy';
+        let hiV = -1, loV = Infinity, hiS = 'DualPol', loS = 'Legacy';
         const srcPool = isRadarIsolated
           ? (STATE.basinSource === 'Legacy' ? ['Legacy'] : ['DualPol'])
-          : PRIMARY_SOURCES;
+          : usableSources();
         srcPool.forEach(s => {
           const val = b.srcQpe[s];
           if (val > hiV) { hiV = val; hiS = s; }
@@ -6855,7 +6575,7 @@
 
         // Hail-contamination guardrail: Level-III DHR diverges sharply from DPR and MRMS
         const dpRef = b.srcQpe.DualPol || 0;
-        const mrRef = b.srcQpe.MRMS || 0;
+        const mrRef = Number.isFinite(b.srcQpe.MRMS) ? b.srcQpe.MRMS : dpRef;
         const lgRef = b.srcQpe.Legacy || 0;
         const refMin = Math.min(dpRef, mrRef);
         const isHailContam = lgRef >= 0.40 && (lgRef - Math.max(dpRef, mrRef)) >= 0.35 && lgRef >= refMin * 1.85;
@@ -7273,7 +6993,7 @@
         ...(STATE.multiSensorStamp ? [['MultiSensor', b.srcQpe.MultiSensor, `Ends ${STATE.multiSensorStamp}`]] : []),
         ['WorstCase',  b.srcQpe.WorstCase,  `Max (${b.worstSrc})`],
         ['BestCase',   b.srcQpe.BestCase,   `Min (${b.bestSrc})`],
-        ['AllBlend',   b.srcQpe.AllBlend,   '5-Src Mean'],
+        ['AllBlend',   b.srcQpe.AllBlend,   `${usableSources().length}-Src Mean`],
         ['SmartBlend', b.srcQpe.SmartBlend, 'Inv-Bias Wt']
       ];
 
@@ -7288,7 +7008,7 @@
           <tr style="${rowBg}border-bottom:1px solid #133352;">
             <td style="padding:2px 4px;font-weight:${isSel ? '900' : '700'};color:${isSel ? '#ffeb3b' : '#bae6fd'};">${sName}${isTop ? ' ★' : ''}</td>
             <td style="padding:2px 4px;color:#94a3b8;font-size:9px;">${note}</td>
-            <td style="padding:2px 4px;text-align:right;font-weight:800;color:#f8fafc;">${qVal.toFixed(2)}"</td>
+            <td style="padding:2px 4px;text-align:right;font-weight:800;color:#f8fafc;">${fx(qVal, 2)}"</td>
             <td style="padding:2px 4px;text-align:right;color:#7dd3fc;">${fx(rPct, 0)}%</td>
             <td style="padding:2px 4px;text-align:right;color:${dVal >= 0 ? '#fda4af' : '#94a3b8'};">${dVal >= 0 ? '+' : ''}${fx(dVal, 2)}"</td>
           </tr>
@@ -8208,7 +7928,7 @@
 
       openModal(`Grid & MRMS Diagnostics (${info.interval} • ${info.activeSrc})`, `
         <div style="margin-bottom:8px;font-size:11px;color:#93c5fd;line-height:1.5;">
-          <div><b>MRMS Chip:</b> <code>${info.mrmsDiag}</code> ${STATE.mrmsMeta?.key ? `<span style="color:#cbd5e1;">(${STATE.mrmsMeta.key}, flipY=${STATE.mrmsMeta.flipY}, latAsc=${STATE.mrmsMeta.latAscending}, y=${STATE.mrmsMeta.bands?.minY}..${STATE.mrmsMeta.bands?.maxY})</span>` : ''}</div>
+          <div><b>MRMS Chip:</b> <code>${info.mrmsDiag}</code> ${STATE.mrmsMeta?.key ? `<span style="color:#cbd5e1;">(${STATE.mrmsMeta.key})</span>` : ''}</div>
           <div><b>Bias:</b> MFB ${STATE.mfbText || '1.00x'} (${info.mfbMode}, #G-R: ${info.gaugeRadarPairs}) • <b>DualPol:</b> ${STATE.dualPolCoverage?.mode || 'DAA'} (strictMask=${STATE.strictRdaMask ? 'ON' : 'OFF'}, rawQpe=${STATE.unblendedRawQpe ? 'ON' : 'OFF'}, mrmsIsolated=${(STATE.strictRdaMask && (STATE.basinSource === 'DualPol' || STATE.basinSource === 'Legacy')) ? 'YES' : 'NO'})</div>
           <div><b>GRID_BBOX:</b> [${info.gridBbox.xmin}, ${info.gridBbox.ymin}] to [${info.gridBbox.xmax}, ${info.gridBbox.ymax}]</div>
           <div><b>Provenance Ledger:</b> <code>${Object.entries(STATE.radarProvenance || {}).map(([rk, p]) => `${rk}:${p.mode}[gap=${p.gapSlots}]`).join(' • ') || 'None'}</code> • <b>Z-R:</b> <code>${STATE.zrProfile} (${ZR_PROFILES[STATE.zrProfile]?.label || 'Z=300R^1.4'})</code> • <b>Window:</b> <code>${STATE.windowAlignment}</code></div>
@@ -8312,9 +8032,8 @@
       const list = [];
       for (const [int, h, layer] of PROFILE_DURATIONS) {
         try {
-          const [qpe, ffg] = await Promise.all([fetchExactNoaaMrmsFloatGrid(h, bbox, endMs), loadFfgGrid(layer, bbox)]);
-          // the fallback images follow the selected interval or are only approximate, so they are not used here
-          if (qpe.ok && ffg.ok && !/^(RFC|IEM)/.test(qpe.src)) list.push({ int, h, qpe: Float32Array.from(qpe.grid), ffg: Float32Array.from(ffg.grid) });
+          const [qpe, ffg] = await Promise.all([fetchMrmsGrid(h, endMs), loadFfgGrid(layer, bbox)]);
+          if (qpe.ok && ffg.ok) list.push({ int, h, qpe: Float32Array.from(qpe.grid), ffg: Float32Array.from(ffg.grid) });
         } catch (e) {}
         if (jobId !== STATE.jobCounter) return;
       }
@@ -8407,13 +8126,13 @@
     // Which source runs highest and lowest across all the office's basins, for the WorstCase/BestCase hovers
     function caseSourceSummary(highest) {
       const word = highest ? 'highest' : 'lowest';
-      const wet = STATE.basins.filter(b => PRIMARY_SOURCES.some(s => b.srcQpe[s] >= 0.01));
+      const wet = STATE.basins.filter(b => usableSources().some(s => b.srcQpe[s] >= 0.01));
       if (!wet.length) return `No rain in any basin, so no source is ${word}.`;
-      const stats = PRIMARY_SOURCES.map(src => {
+      const stats = usableSources().map(src => {
         let sum = 0, wins = 0;
         wet.forEach(b => {
           sum += b.srcQpe[src] || 0;
-          const vals = PRIMARY_SOURCES.map(s => b.srcQpe[s] || 0);
+          const vals = usableSources().map(s => b.srcQpe[s] || 0);
           const target = highest ? Math.max(...vals) : Math.min(...vals);
           const tied = vals.filter(v => v === target).length; // a tie is shared
           if ((b.srcQpe[src] || 0) === target) wins += 1 / tied;
@@ -8642,7 +8361,6 @@
         STATE.layers.left.rivers = false;
         STATE.layers.right.rivers = false;
         document.querySelectorAll('.chk-layer[data-layer="rivers"]').forEach(chk => { chk.checked = false; });
-        MRMS_CATALOG_CACHE = { ts: 0, items: [] };
         showToast(`Switching to WFO ${nextCwa}: Discovering overlapping 230km WSR-88D RDAs & USGS WBD HUCs...`);
         await loadOfficialCwaAndCounties(nextCwa, true);
         await loadOfficialUsgsWbdBasins(STATE.hucLevel);
@@ -8703,7 +8421,7 @@
         sbTip.style.top = `${r.bottom + 6}px`;
         sbTip.style.left = `${Math.max(10, Math.min(window.innerWidth - 245, r.left - 80))}px`;
         sbTip.innerHTML = `<div style="font-weight:800;color:#72e8ff;border-bottom:1px solid #1e4973;margin-bottom:4px;padding-bottom:2px;">SmartBlend Inverse-Bias Weights (${STATE.interval})</div>` +
-          PRIMARY_SOURCES.map(s => `<div style="display:flex;justify-content:space-between;font-family:Consolas,monospace;"><span>${s} (±${STATE.sourceBiases[s].toFixed(3)}")</span><b style="color:#ffeb3b;">${(STATE.smartWeights[s] * 100).toFixed(1)}%</b></div>`).join('');
+          usableSources().map(s => `<div style="display:flex;justify-content:space-between;font-family:Consolas,monospace;"><span>${s} (±${STATE.sourceBiases[s].toFixed(3)}")</span><b style="color:#ffeb3b;">${(STATE.smartWeights[s] * 100).toFixed(1)}%</b></div>`).join('');
         sbTip.style.display = 'block';
       });
       sbBtn.addEventListener('mouseleave', () => { sbTip.style.display = 'none'; });
@@ -8774,7 +8492,7 @@
             <li><b>Legacy:</b> NEXRAD Level-III <code>DHR</code> (#32) hybrid-scan reflectivity converted via <code>Z = 300 R^1.4</code>. Useful for cross-checking dual-pol dropouts, though more prone to hail and bright-band high bias.</li>
             <li><b>HPE (High-Res Precip Estimator):</b> Inverse-range and beam-height weighted multi-radar mosaic across enabled WSR-88D RDAs to reduce single-radar range/overshooting seams.</li>
             <li><b>BIASHPE:</b> Gauge-adjusted HPE scaled by the live Mean-Field Bias (<code>MFB</code>) factor against QC'd rain gauges. The header surfaces <code>#G-R</code> (paired gauge-radar count) beside MFB so forecasters can judge sample support.</li>
-            <li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor QPE (Radar-Only F32 GeoTIFF / S3 GRIB2 worker with RFC/IEM fallbacks). On <code>15MIN</code> and <code>30MIN</code> windows, status chips note <code>(01H-ref)</code> when no native sub-hourly MRMS grid is available.</li>
+            <li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor radar-only QPE, read from NOAA's public files. Uses the matching 15-minute, hourly or since-12Z product (30 min is two 15-minute files). If it cannot be loaded, MRMS shows no data and is left out of the blends.</li>
           </ul>
 
           <h4 style="color:#72e8ff;margin:10px 0 4px;">2. Blend &amp; Selection Methods</h4>
