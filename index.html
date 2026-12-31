@@ -5738,7 +5738,7 @@
           chunk.forEach(s => {
             loaded.add(s.id);
             const t = reports.has(s.id) && dcpTotal(reports.get(s.id), win);
-            if (t) rows.push({ ...s, ...t, aligned: endMs - t.to <= win.matchLag });
+            if (t) rows.push({ ...s, ...t, aligned: endMs - t.to <= win.matchLag, series: reports.get(s.id) });
           });
         } catch (e) {
           failed += chunk.length; reason = e.message;
@@ -6043,7 +6043,7 @@
       sites.forEach(s => {
         loaded.add(s.id);
         const t = part.reports[s.id] && dcpTotal(part.reports[s.id], win);
-        if (t) rows.push({ ...s, ...t, aligned: endMs - t.to <= win.matchLag });
+        if (t) rows.push({ ...s, ...t, aligned: endMs - t.to <= win.matchLag, series: part.reports[s.id] });
       });
       return { rows, loaded, failed: 0, reason: '', nSites: sites.length };
     }
@@ -6127,7 +6127,7 @@
       sites.forEach(site => {
         loaded.add(site.id);
         const t = dcpTotal(reports.get(site.id), win);
-        if (t) rows.push({ ...site, ...t, aligned: endMs - t.to <= win.matchLag });
+        if (t) rows.push({ ...site, ...t, aligned: endMs - t.to <= win.matchLag, series: reports.get(site.id) });
       });
       return { rows, loaded, failed: 0, reason: '', nSites: sites.length, via: ' via HADS' };
     }
@@ -6384,6 +6384,12 @@
           STATE.gauges = gauges;
           showObs(` • DCP${dcp.via || ''} ${added}/${dcp.nSites}${late ? ` (${late} end earlier*)` : ''}`, dcp.failed ? `DCP ${dcp.failed} sites: ${dcp.reason}` : '');
           recomputeAllFfmpBasinsAndRender();
+          const airportIds = (Array.isArray(iemJson?.data) ? iemJson.data : []).filter(d => /ASOS|AWOS/.test(d.network || '') && inCwa(Number(d.lat), Number(d.lon))).map(d => String(d.station));
+          loadAirportReadings(STATE.activeCwa, airportIds, endMs, sharedAsos?.csv)
+            .catch(() => []) // DCP alone if the airport download fails
+            .then(airports => isStale() ? false : computeRadarBias(dcp.rows, airports, endMs, isStale))
+            .then(done => { if (done && !isStale()) recomputeAllFfmpBasinsAndRender(); })
+            .catch(() => {});
           if (!late) return;
           const note = ` • DCP${dcp.via || ''} ${added}/${dcp.nSites}`;
           const problem = dcp.failed ? `DCP ${dcp.failed} sites: ${dcp.reason}` : '';
@@ -6396,12 +6402,138 @@
         .catch(e => { if (!isStale()) showObs('', `DCP ${e.message}`); });
     }
 
+    // Mean-field bias for each radar (gauge total / radar total), from 1-hour gauge and 1-hour radar (DAA) amounts.
+    // Looks back hour by hour until a radar has BIAS_MIN_PAIRS rainy pairs; with fewer it stays 1.00.
+    const BIAS_MIN_PAIRS = 10, BIAS_MAX_HOURS = 12;
+
+    // Radar used for a grid cell: the nearest one that covers it (same choice as the HPE mosaic)
+    function nearestRadar(i, radars) {
+      let best = null, dist = 230.0;
+      radars.forEach(rk => {
+        const lut = RADAR_LUTS[rk];
+        if (lut.azSlot[i] >= 0 && lut.distKmArr[i] <= dist) { dist = lut.distKmArr[i]; best = rk; }
+      });
+      return best;
+    }
+
+    const gridCell = (lat, lon) => {
+      const x = Math.floor((lon - GRID_BBOX.xmin) / ((GRID_BBOX.xmax - GRID_BBOX.xmin) / GRID_W));
+      const y = Math.floor((GRID_BBOX.ymax - lat) / ((GRID_BBOX.ymax - GRID_BBOX.ymin) / GRID_H));
+      return x >= 0 && x < GRID_W && y >= 0 && y < GRID_H ? y * GRID_W + x : -1;
+    };
+
+    // Airport (ASOS/AWOS) hourly rain readings, one entry per station: { id, lat, lon, readings: [[epoch, inches]] }
+    function parseAirportReadings(text) {
+      const lines = text.split(/\r?\n/).filter(l => l && !l.startsWith('#'));
+      const head = (lines.shift() || '').split(',');
+      const col = n => head.indexOf(n);
+      if (col('p01i') < 0 || col('valid') < 0) throw new Error('unexpected reply');
+      const sites = new Map();
+      lines.forEach(line => {
+        const f = line.split(',');
+        const t = Date.parse(f[col('valid')].replace(' ', 'T') + 'Z'), v = parseFloat(f[col('p01i')]);
+        if (!Number.isFinite(t) || !(v >= 0 && v < 12)) return;
+        const id = f[col('station')];
+        if (!sites.has(id)) sites.set(id, { id, lat: +f[col('lat')], lon: +f[col('lon')], readings: [] });
+        sites.get(id).readings.push([t, v]);
+      });
+      return [...sites.values()].filter(a => inCwa(a.lat, a.lon));
+    }
+
+    // Uses the shared file when there is one, otherwise one IEM request for the whole office
+    async function loadAirportReadings(cwa, ids, endMs, sharedCsv) {
+      if (sharedCsv) return parseAirportReadings(sharedCsv);
+      if (!ids.length) return [];
+      return obsCached(`asoshr|${cwa}`, 570000, async () => {
+        const q = new URLSearchParams({ data: 'p01i', tz: 'Etc/UTC', format: 'onlycomma', latlon: 'yes', report_type: '3', trace: '0.0001', missing: 'M',
+          sts: new Date(endMs - (BIAS_MAX_HOURS + 1) * 3600000).toISOString(), ets: new Date(endMs).toISOString() });
+        ids.forEach(id => q.append('station', id));
+        const resp = await iemFetch(`https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?${q}`, 20000);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return parseAirportReadings(await resp.text());
+      });
+    }
+
+    async function computeRadarBias(rows, airports, endMs, isStale) {
+      const HOUR = 3600000;
+      const cwa = STATE.activeCwa;
+      const radars = Object.keys(RADARS).filter(k => RADARS[k].enabled && RADAR_LUTS[k]);
+      const stats = {};
+      radars.forEach(rk => { stats[rk] = { g: 0, r: 0, pairs: 0, hours: 0 }; });
+
+      const gauges = [];
+      const add = (lat, lon, data) => {
+        const i = gridCell(lat, lon);
+        const rk = i < 0 ? null : nearestRadar(i, radars);
+        if (rk) gauges.push({ i, rk, ...data });
+      };
+      airports.forEach(a => { if (GAUGE_OVERRIDES[a.id] !== 'ignore') add(a.lat, a.lon, { readings: a.readings }); });
+      rows.forEach(row => {
+        if (!row.series || GAUGE_OVERRIDES[`DCP_${row.id}`] === 'ignore') return;
+        // a DCP at the same spot as an airport would count that rain twice
+        if (airports.some(a => haversineKm(a.lat, a.lon, row.lat, row.lon) < 0.5)) return;
+        add(row.lat, row.lon, { series: row.series });
+      });
+
+      const top = Math.floor(endMs / HOUR) * HOUR;
+      const lists = {};
+      for (let h = 0; h < BIAS_MAX_HOURS && !isStale(); h++) {
+        const end = top - h * HOUR;
+        const win = dcpWindow(end - HOUR, end, '1HR');
+        for (const rk of radars) {
+          const st = stats[rk];
+          if (st.pairs >= BIAS_MIN_PAIRS) continue;
+          // gauges that reported rain for this hour: DCPs end on the hour, airports a few minutes before it
+          const wet = [];
+          gauges.filter(g => g.rk === rk).forEach(g => {
+            let val, to;
+            if (g.readings) {
+              const r = g.readings.filter(x => x[0] > end - 15 * MIN_MS && x[0] <= end + 2 * MIN_MS).sort((x, y) => y[0] - x[0])[0];
+              if (r) [to, val] = r;
+            } else {
+              const t = dcpTotal(g.series, win);
+              if (t && Math.abs(t.to - end) <= 5 * MIN_MS) ({ val, to } = t);
+            }
+            if (val >= 0.01) wet.push({ i: g.i, val, to });
+          });
+          if (!wet.length) continue;
+          if (!lists[rk]) lists[rk] = await listS3Level3Scans(RADARS[rk].s3, 'DAA', top - BIAS_MAX_HOURS * HOUR, top + 600000);
+          for (const w of wet) {
+            // the radar's 1-hour total ending when the gauge's hour ended
+            const item = lists[rk].reduce((best, c) => Math.abs(c.epoch - w.to) <= 480000 && (!best || Math.abs(c.epoch - w.to) < Math.abs(best.epoch - w.to)) ? c : best, null);
+            const scan = item && await fetchDaaScan(item, rk);
+            if (!scan) continue;
+            const radar = scanValueAtCell(rk, scan, w.i);
+            if (radar < 0.01 || w.val > Math.max(2.0, radar * 4.0 + 1.0)) continue; // no radar rain, or a gross gauge error
+            st.g += w.val; st.r += radar; st.pairs++; st.hours = h + 1;
+          }
+        }
+        if (radars.every(rk => stats[rk].pairs >= BIAS_MIN_PAIRS)) break;
+      }
+      if (isStale() || cwa !== STATE.activeCwa) return false;
+
+      const byRadar = {};
+      radars.forEach(rk => {
+        const st = stats[rk];
+        const mfb = st.pairs >= BIAS_MIN_PAIRS ? Math.min(1.60, Math.max(0.50, st.g / st.r)) : 1.00;
+        byRadar[rk] = { mfb, pairs: st.pairs, hours: st.hours };
+      });
+      STATE.radarBias = { cwa, at: Date.now(), byRadar };
+      return true;
+    }
+
+    // Saved biases, if they belong to this office and are under 2 hours old
+    function currentRadarBias() {
+      const b = STATE.radarBias;
+      return b && !STATE.archiveMode && b.cwa === STATE.activeCwa && Date.now() - b.at < 7200000 ? b.byRadar : {};
+    }
+
     // =========================================================================
     // FFMP 5-SOURCE + 5-BLEND BASIN AGGREGATION, BIAS VERIFICATION & AUTO-FILTER
     // =========================================================================
     function recomputeAllFfmpBasinsAndRender() {
-      // 1. Compute Mean-Field Bias (BIASHPE = MFB * HPE) and per-source MAE against active rain gauges (with AWIPS gross-error QC)
-      let sumG = 0, sumHpe = 0, wetPairs = 0;
+      // 1. Apply each radar's mean-field bias (BIASHPE = MFB * HPE) and compute per-source MAE against active rain gauges (with AWIPS gross-error QC)
+      let wetPairs = 0;
       const errSums = { DualPol: 0, Legacy: 0, HPE: 0, BIASHPE: 0, MRMS: 0 };
       let nEval = 0;
 
@@ -6410,61 +6542,19 @@
         if ((g.aligned === false && !g.radarAt) || isGaugeExcluded(g)) continue;
         const hpeAtG  = g.radarAt ? g.radarAt.HPE : sampleGridAtLatLon(STATE.grids.HPE, g.lat, g.lon);
         if (g.val >= 0.05 || hpeAtG >= 0.05) {
-          sumG += g.val;
-          sumHpe += hpeAtG;
           wetPairs++;
         }
       }
 
-      let mfb = 1.00;
-      let mfbMode = 'unity';
-      const validPairs = [];
-      for (let i = 0; i < STATE.gauges.length; i++) {
-        const g = STATE.gauges[i];
-        if ((g.aligned === false && !g.radarAt) || isGaugeExcluded(g)) continue;
-        const hpeAtG  = g.radarAt ? g.radarAt.HPE : sampleGridAtLatLon(STATE.grids.HPE, g.lat, g.lon);
-        if (g.val >= 0.03 || hpeAtG >= 0.03) {
-          validPairs.push({ lat: g.lat, lon: g.lon, gVal: g.val, hVal: Math.max(0.02, hpeAtG) });
-        }
-      }
-
-      const memKey = `${STATE.activeCwa}_${STATE.interval}_${STATE.archiveMode ? 'ARCH' : 'LIVE'}`;
-      const priorMem = STATE.mfbMemory[memKey];
-      const nowMs = Date.now();
-      const memFresh = priorMem && (nowMs - priorMem.ts) <= 3600000;
-
-      if (wetPairs >= 3 && sumHpe > 0.05) {
-        const rawMfb = Math.min(1.60, Math.max(0.50, sumG / sumHpe));
-        if (memFresh) {
-          mfb = Math.min(1.60, Math.max(0.50, 0.65 * rawMfb + 0.35 * priorMem.mfb));
-          mfbMode = 'damped-mfb';
-        } else {
-          mfb = rawMfb;
-          mfbMode = 'gauge-mfb';
-        }
-        STATE.mfbMemory[memKey] = { mfb, ts: nowMs, pairs: wetPairs, interval: STATE.interval };
-        try { localStorage.setItem('hva_mfb_memory_v41', JSON.stringify(STATE.mfbMemory)); } catch (e) {}
-      } else if (wetPairs >= 1 && sumHpe > 0.05) {
-        const rawMfb = Math.min(1.60, Math.max(0.50, sumG / sumHpe));
-        const anchor = memFresh ? priorMem.mfb : 1.00;
-        mfb = Math.min(1.60, Math.max(0.50, 0.50 * rawMfb + 0.50 * anchor));
-        mfbMode = 'low-n-mfb';
-        STATE.mfbMemory[memKey] = { mfb, ts: nowMs, pairs: wetPairs, interval: STATE.interval };
-        try { localStorage.setItem('hva_mfb_memory_v41', JSON.stringify(STATE.mfbMemory)); } catch (e) {}
-      } else if (memFresh && Math.abs(priorMem.mfb - 1.00) > 0.02) {
-        const ageMin = (nowMs - priorMem.ts) / 60000;
-        const decay = Math.exp(-ageMin / 25.0);
-        mfb = 1.00 + (priorMem.mfb - 1.00) * decay;
-        mfbMode = 'decayed-mfb';
-      } else {
-        mfb = 1.00;
-        mfbMode = 'no-pairs';
-      }
-      if (wetPairs < 10) { mfb = 1.00; mfbMode = 'under-10-pairs'; }
-      STATE.meanFieldBias = +mfb.toFixed(2);
-      STATE.mfbMode = mfbMode;
-      STATE.gaugeRadarPairs = wetPairs;
-      document.getElementById('lblRightMfb').textContent = `MFB: ${STATE.meanFieldBias.toFixed(2)}x (${mfbMode} #G-R: ${wetPairs})`;
+      const biasByRadar = currentRadarBias();
+      const biasRadars = Object.keys(biasByRadar).filter(k => RADARS[k]?.enabled && RADAR_LUTS[k]);
+      const applied = biasRadars.filter(k => biasByRadar[k].pairs >= BIAS_MIN_PAIRS);
+      STATE.gaugeRadarPairs = biasRadars.reduce((a, k) => a + biasByRadar[k].pairs, 0);
+      STATE.mfbText = biasRadars.length
+        ? biasRadars.map(k => `${k} ${biasByRadar[k].mfb.toFixed(2)}x (${biasByRadar[k].pairs} prs)`).join(' • ')
+        : '1.00x (no hourly pairs yet)';
+      STATE.mfbMode = applied.length ? 'per-radar' : 'under-10-pairs';
+      document.getElementById('lblRightMfb').textContent = `MFB: ${STATE.mfbText}`;
 
       const nCells = GRID_W * GRID_H;
       const rdaMask = buildEnabledRdaMask();
@@ -6481,7 +6571,9 @@
       }
       for (let i = 0; i < nCells; i++) {
         const hVal = STATE.grids.HPE[i];
-        STATE.grids.BIASHPE[i] = hVal < 0.005 ? 0 : +(Math.max(0, hVal * mfb)).toFixed(3);
+        if (hVal < 0.005) { STATE.grids.BIASHPE[i] = 0; continue; }
+        const rk = applied.length ? nearestRadar(i, biasRadars) : null;
+        STATE.grids.BIASHPE[i] = +(hVal * (rk ? biasByRadar[rk].mfb : 1)).toFixed(3);
       }
 
       // Evaluate gauge MAE across all 5 primary FFMP sources (excluding gross sensor errors)
@@ -6866,7 +6958,7 @@
       document.getElementById('lblLeftQpeTitle').textContent  = `${leftTitlePrefix} (${STATE.interval} - INCHES) — ${srcSuffix}`;
       document.getElementById('lblLeftQpeMax').textContent    = `Max: ${maxVal.toFixed(2)}"`;
       document.getElementById('lblRightQpeTitle').textContent = `${rightTitlePrefix} (${STATE.interval} - INCHES) — ${srcSuffix}`;
-      document.getElementById('lblRightMfb').textContent      = `Max: ${maxVal.toFixed(2)}" • MFB: ${STATE.meanFieldBias.toFixed(2)}x (#G-R: ${STATE.gaugeRadarPairs || 0})`;
+      document.getElementById('lblRightMfb').textContent      = `Max: ${maxVal.toFixed(2)}" • MFB: ${STATE.mfbText || '1.00x'}`;
 
       updatePaneLegendsVisibility();
 
@@ -7113,7 +7205,7 @@
         ['DualPol',    b.srcQpe.DualPol,    'L3 DPR/DAA'],
         ['Legacy',     b.srcQpe.Legacy,     'L3 DHR Z-R'],
         ['HPE',        b.srcQpe.HPE,        'Multi-RDA'],
-        ['BIASHPE',    b.srcQpe.BIASHPE,    `MFB ${STATE.meanFieldBias.toFixed(2)}x`],
+        ['BIASHPE',    b.srcQpe.BIASHPE,    `MFB per radar`],
         ['MRMS',       b.srcQpe.MRMS,       'NOAA F32'],
         ['WorstCase',  b.srcQpe.WorstCase,  `Max (${b.worstSrc})`],
         ['BestCase',   b.srcQpe.BestCase,   `Min (${b.bestSrc})`],
@@ -8036,7 +8128,7 @@
       openModal(`Grid & MRMS Diagnostics (${info.interval} • ${info.activeSrc})`, `
         <div style="margin-bottom:8px;font-size:11px;color:#93c5fd;line-height:1.5;">
           <div><b>MRMS Chip:</b> <code>${info.mrmsDiag}</code> ${STATE.mrmsMeta?.key ? `<span style="color:#cbd5e1;">(${STATE.mrmsMeta.key}, flipY=${STATE.mrmsMeta.flipY}, latAsc=${STATE.mrmsMeta.latAscending}, y=${STATE.mrmsMeta.bands?.minY}..${STATE.mrmsMeta.bands?.maxY})</span>` : ''}</div>
-          <div><b>Bias:</b> MFB ${info.mfb.toFixed(2)}x (${info.mfbMode}, #G-R: ${info.gaugeRadarPairs}, mem=${Object.keys(STATE.mfbMemory || {}).length}) • <b>DualPol:</b> ${STATE.dualPolCoverage?.mode || 'DAA'} (strictMask=${STATE.strictRdaMask ? 'ON' : 'OFF'}, rawQpe=${STATE.unblendedRawQpe ? 'ON' : 'OFF'}, mrmsIsolated=${(STATE.strictRdaMask && (STATE.basinSource === 'DualPol' || STATE.basinSource === 'Legacy')) ? 'YES' : 'NO'})</div>
+          <div><b>Bias:</b> MFB ${STATE.mfbText || '1.00x'} (${info.mfbMode}, #G-R: ${info.gaugeRadarPairs}) • <b>DualPol:</b> ${STATE.dualPolCoverage?.mode || 'DAA'} (strictMask=${STATE.strictRdaMask ? 'ON' : 'OFF'}, rawQpe=${STATE.unblendedRawQpe ? 'ON' : 'OFF'}, mrmsIsolated=${(STATE.strictRdaMask && (STATE.basinSource === 'DualPol' || STATE.basinSource === 'Legacy')) ? 'YES' : 'NO'})</div>
           <div><b>GRID_BBOX:</b> [${info.gridBbox.xmin}, ${info.gridBbox.ymin}] to [${info.gridBbox.xmax}, ${info.gridBbox.ymax}]</div>
           <div><b>Provenance Ledger:</b> <code>${Object.entries(STATE.radarProvenance || {}).map(([rk, p]) => `${rk}:${p.mode}[gap=${p.gapSlots}]`).join(' • ') || 'None'}</code> • <b>Z-R:</b> <code>${STATE.zrProfile} (${ZR_PROFILES[STATE.zrProfile]?.label || 'Z=300R^1.4'})</code> • <b>Window:</b> <code>${STATE.windowAlignment}</code></div>
           <div style="margin:4px 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -8575,7 +8667,7 @@
           <h4 style="color:#72e8ff;margin:10px 0 4px;">HVA vs. AWIPS / RPG / RDA: HPE &amp; BIASHPE Differences</h4>
           <ul style="padding-left:18px;line-height:1.5;">
             <li><b>HPE (Mosaic &amp; Tilt Selection):</b> Operational AWIPS/RPG HPE builds a 1-km mosaic from site-adapted radar products using RPG coverage masks, terrain/DEM beam-blockage tables, and height-of-lowest-tilt/outage logic. HVA emulates this client-side on a 480&times;360 grid using a nearest-radar mosaic with outage fallback to the next-nearest active radar, a light <code>0.75/0.25</code> seam blend near ~115 km, and a 4/3 Earth beam-height table (<code>BEAM_BLOCKAGE_TABLES</code> defaults to 0 without live RPG blockage exports).</li>
-            <li><b>BIASHPE (MFB &amp; Pairing):</b> Operational AWIPS/RFC bias adjustment uses site/RFC-managed gauge-radar pairing, recursive/rolling bias memory, and radar-umbrella/quality-control state inside the RPG/AWIPS pipeline. HVA computes a scalar <code>MFB</code> from live IEM/USGS gauges paired against <code>HPE</code>/<code>MRMS</code> (with gross-error QC), applies sample-gated damping (<code>damped-mfb</code>, <code>low-n-mfb</code>, <code>decayed-mfb</code>) in <code>STATE.mfbMemory</code>, and falls back to <code>1.00&times;</code> (<code>no-pairs</code>) when no wet pairs pass QC&mdash;so <code>HPE</code> and <code>BIASHPE</code> can match during dry or unpaired runs.</li>
+            <li><b>BIASHPE (MFB &amp; Pairing):</b> Each radar gets its own mean-field bias (gauge total / radar total) from 1-hour airport and DCP gauge amounts and 1-hour radar amounts, looking back up to 12 hours for 10 rainy pairs, otherwise <code>1.00&times;</code>. It is applied to the HPE cells nearest that radar. It multiplies radar rain, so it cannot add rain where HPE is zero. AWIPS uses its own MPE/RFC bias tables and gauge QC, so values will differ.</li>
             <li><b>RDA Hardware Sheets vs. Adaptation:</b> Embedded <code>RDA_HARDWARE_TABLES</code> records (frequency, gain, noise floors, spectrum filter, <code>PL-*</code> losses) are static hardware/calibration diagnostics, not scan-to-scan terrain blockage tables.</li>
           </ul>
 
