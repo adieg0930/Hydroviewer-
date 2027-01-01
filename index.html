@@ -830,6 +830,11 @@
           <button id="btnHuc10" class="hva-btn" style="padding:1px 5px;font-size:9.5px;">HUC-10</button>
         </div>
       </div>
+      <div class="layer-item" style="justify-content:flex-start;gap:3px;padding-top:2px;border-top:1px solid #163a5c;">
+        <input type="checkbox" class="chk-layer" data-pane="left" data-layer="rain" />
+        <input type="checkbox" class="chk-layer" data-pane="right" data-layer="rain" />
+        <span title="NOAA MRMS radar rain rate right now (inches per hour)">Rain Rate (MRMS)</span>
+      </div>
       <div class="layer-item" style="justify-content:flex-start;gap:3px;padding-top:2px;border-top:1px solid #163a5c;flex-wrap:wrap;">
         <input type="checkbox" class="chk-layer" data-pane="left" data-layer="flash" />
         <input type="checkbox" class="chk-layer" data-pane="right" data-layer="flash" />
@@ -1359,8 +1364,8 @@
       leftView: 'map',
       rightView: 'map',
       layers: {
-        left:  { precipObs: true,  qpeImage: true,  basins: false, rivers: false, hydroWarn: true,  convWarn: true,  liveNexrad: false, radars: true,  cwaBound: true, cursorReadout: true },
-        right: { precipObs: false, qpeImage: false, basins: true,  rivers: false, hydroWarn: true,  convWarn: false, liveNexrad: false, radars: false, cwaBound: true, cursorReadout: true, flash: false }
+        left:  { precipObs: true,  qpeImage: true,  basins: false, rivers: false, hydroWarn: true,  convWarn: true,  liveNexrad: false, radars: true,  cwaBound: true, cursorReadout: true, rain: false },
+        right: { precipObs: false, qpeImage: false, basins: true,  rivers: false, hydroWarn: true,  convWarn: false, liveNexrad: false, radars: false, cwaBound: true, cursorReadout: true, flash: false, rain: false }
       },
       cwaGeoJson: FALLBACK_PAH_CWA_GEOJSON,
       countiesGeoJson: null,
@@ -2552,7 +2557,7 @@
           const ratioPct = ffgVal > 0 ? Math.round((qpeVal / ffgVal) * 100) : 'n/a';
           const brHit = AWIPS_OHA_PALETTE.find(b => qpeVal >= b.min);
           const brTxt = qpeVal < 0.01 ? 'dry' : (brHit ? (brHit.min >= 8 ? '8.00"+' : `${brHit.min.toFixed(2)}–${brHit.max.toFixed(2)}"`) : '');
-          coordBox.textContent = `${lat.toFixed(3)}, ${lon.toFixed(3)} • ${activeSrc}: ${qpeVal.toFixed(2)}" [${brTxt}] (${ratioPct}% FFG)${flashReadout(side, lat, lon)}`;
+          coordBox.textContent = `${lat.toFixed(3)}, ${lon.toFixed(3)} • ${activeSrc}: ${qpeVal.toFixed(2)}" [${brTxt}] (${ratioPct}% FFG)${flashReadout(side, lat, lon)}${rainReadout(side, lat, lon)}`;
         });
       });
 
@@ -4790,7 +4795,7 @@
         return { key, meta: normalizeGridMeta(decoded.grid), ...decoded };
       }
 
-      sampleMm(decoded, lat, lon, { flipY = true } = {}) {
+      sampleMm(decoded, lat, lon, { flipY = true, keepMissing = false } = {}) {
         const { grid, values } = decoded;
         const meta = normalizeGridMeta(grid);
         let nLon = normalizeLon(lon);
@@ -4804,7 +4809,7 @@
         const baseRow = meta.latAscending ? (meta.ny - 1 - jVis) : jVis;
         const srcRow = flipY ? (meta.ny - 1 - baseRow) : baseRow;
         const v = values[srcRow * meta.nx + i];
-        if (!Number.isFinite(v) || v < 0) return 0;
+        if (!Number.isFinite(v) || v < 0) return keepMissing ? NaN : 0;
         // Guard against GRIB2 products that already store values in inches vs mm
         return v;
       }
@@ -6138,6 +6143,7 @@
         const lat = Number(g.latitude ?? g.lat ?? g.y ?? g.geoLocation?.latitude ?? g.geom?.coordinates?.[1]);
         const lon = Number(g.longitude ?? g.lon ?? g.x ?? g.geoLocation?.longitude ?? g.geom?.coordinates?.[0]);
         if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        if (!inCwa(lat, lon)) continue; // river points stay inside the selected office's outline
 
         const inBbox = lon >= CWA_BBOX.xmin - padLon && lon <= CWA_BBOX.xmax + padLon && lat >= CWA_BBOX.ymin - padLat && lat <= CWA_BBOX.ymax + padLat;
         if (!inBbox && rawGauges.length > 250) continue;
@@ -6927,8 +6933,120 @@
       return ` • FLASH ${flashModel(side)}: ${Number.isFinite(v) ? Math.round(v) + ' cfs/mi²' : 'n/a'}`;
     }
 
+    // MRMS instantaneous rain rate (NOAA files are mm/hr, shown here as in/hr), one file every 2 minutes
+    const RAIN_STEPS = [
+      [4, [255, 255, 255]], [3, [217, 70, 239]], [2, [153, 27, 27]], [1.5, [220, 38, 38]], [1, [249, 115, 22]],
+      [0.5, [250, 204, 21]], [0.25, [21, 128, 61]], [0.1, [34, 197, 94]], [0.01, [56, 189, 248]]
+    ];
+    const RAIN = { data: null, pane: { left: {}, right: {} } };
+
+    async function loadRain() {
+      const box = [GRID_BBOX.xmin, GRID_BBOX.ymin, GRID_BBOX.xmax, GRID_BBOX.ymax].join(',');
+      const key = `${box}|${STATE.archiveMode ? STATE.archiveIso : ''}`;
+      const have = RAIN.data;
+      if (have && have.key === key && (have.loading || Date.now() - have.at < 110000)) return;
+      const d = RAIN.data = { key, loading: true, at: Date.now(), grid: have && have.key === key ? have.grid : null, url: have && have.key === key ? have.url : null, time: have && have.key === key ? have.time : null, max: have && have.key === key ? have.max : 0 };
+      try {
+        if (!MRMS_CLIENT.worker) throw new Error('This browser cannot unpack MRMS files');
+        const target = flashTargetTime();
+        const raw = await MRMS_CLIENT.fetchAndDecode('PrecipRate_00.00', target);
+        const m = raw.key.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/);
+        const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        if (target - t > 20 * 60000) throw new Error('file is more than 20 minutes old');
+        const { xmin, xmax, ymin, ymax } = GRID_BBOX;
+        const w = Math.round((xmax - xmin) / 0.01), h = Math.round((ymax - ymin) / 0.01);
+        const vals = new Float32Array(w * h).fill(NaN);
+        let covered = 0, max = 0;
+        for (let y = 0; y < h; y++) {
+          const lat = ymax - (y + 0.5) * (ymax - ymin) / h;
+          for (let x = 0; x < w; x++) {
+            const mm = MRMS_CLIENT.sampleMm(raw, lat, xmin + (x + 0.5) * (xmax - xmin) / w, { keepMissing: true });
+            if (mm === null || Number.isNaN(mm)) continue;
+            covered++;
+            const v = mm / 25.4;
+            vals[y * w + x] = v;
+            if (v > max) max = v;
+          }
+        }
+        if (!covered) throw new Error('no MRMS coverage here');
+        Object.assign(d, { grid: { vals, w, h, xmin, xmax, ymin, ymax }, time: t, max, url: null, error: '' });
+      } catch (e) {
+        console.warn('Rain rate:', e.message);
+        Object.assign(d, { grid: null, url: null, error: e.message });
+      }
+      d.loading = false;
+      if (RAIN.data === d) renderRain();
+    }
+
+    // Picture of the grid, with rows spaced the way the web map spaces latitude
+    function rainImage(d) {
+      if (d.url) return d.url;
+      const { vals, w, h, ymin, ymax } = d.grid;
+      const merc = lat => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+      const top = merc(ymax), bot = merc(ymin);
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d'), img = ctx.createImageData(w, h);
+      for (let y = 0; y < h; y++) {
+        const my = top - (y + 0.5) / h * (top - bot);
+        const lat = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
+        const src = Math.min(h - 1, Math.max(0, Math.floor((ymax - lat) / (ymax - ymin) * h)));
+        for (let x = 0; x < w; x++) {
+          const v = vals[src * w + x];
+          if (!(v >= 0.01)) continue;
+          const c = RAIN_STEPS.find(st => v >= st[0])[1];
+          const o = (y * w + x) * 4;
+          img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return (d.url = canvas.toDataURL('image/png'));
+    }
+
+    function renderRain() {
+      ['left', 'right'].forEach(side => {
+        const m = PANE[side] && PANE[side].map;
+        if (!m) return;
+        const p = RAIN.pane[side], d = RAIN.data, on = STATE.layers[side].rain;
+        const url = on && d && d.grid ? rainImage(d) : null;
+        if (p.url !== url) {
+          if (p.layer) m.removeLayer(p.layer);
+          p.layer = url ? L.imageOverlay(url, [[d.grid.ymin, d.grid.xmin], [d.grid.ymax, d.grid.xmax]], { opacity: 0.8, interactive: false, zIndex: 216 }).addTo(m) : null;
+          p.url = url;
+        }
+        if (!p.legend) {
+          p.legend = document.createElement('div');
+          p.legend.style.cssText = 'position:absolute;right:6px;z-index:800;background:rgba(6,26,46,0.92);color:#e0f2fe;border:1px solid #38bdf8;border-radius:4px;padding:3px 6px;font:700 9.5px Consolas,monospace;pointer-events:none;';
+          m.getContainer().appendChild(p.legend);
+        }
+        p.legend.style.display = on ? 'block' : 'none';
+        p.legend.style.bottom = STATE.layers[side].flash ? '78px' : '22px'; // sit above the FLASH key
+        if (on) {
+          const chips = [...RAIN_STEPS].reverse().map(([v, c]) => `<span style="display:inline-block;text-align:center;min-width:24px;background:rgb(${c});color:${v === 2 || v === 1.5 || v === 0.25 ? '#fff' : '#000'};padding:0 2px;">${v}</span>`).join('');
+          const status = !d || (d.loading && !d.grid) ? 'loading...' : !d.grid ? `NO DATA (${d.error})` : `valid ${new Date(d.time).toISOString().slice(11, 16)}Z • max ${d.max.toFixed(2)}`;
+          p.legend.innerHTML = `<div>MRMS rain rate (in/hr)</div><div>${chips}</div><div>${status}</div>`;
+        }
+      });
+    }
+
+    function refreshRain() {
+      if (STATE.layers.left.rain || STATE.layers.right.rain) loadRain();
+      renderRain();
+    }
+
+    function rainReadout(side, lat, lon) {
+      const d = STATE.layers[side].rain && RAIN.data;
+      if (!d || !d.grid) return '';
+      const g = d.grid;
+      const x = Math.floor((lon - g.xmin) / (g.xmax - g.xmin) * g.w), y = Math.floor((g.ymax - lat) / (g.ymax - g.ymin) * g.h);
+      if (x < 0 || y < 0 || x >= g.w || y >= g.h) return '';
+      const v = g.vals[y * g.w + x];
+      return ` • Rate: ${Number.isFinite(v) ? v.toFixed(2) + ' in/hr' : 'n/a'}`;
+    }
+
     function renderQpeCanvasOverlay() {
       refreshFlash();
+      refreshRain();
       const activeSrc = STATE.basinSource === 'TopPerf' ? STATE.topPerformer : STATE.basinSource;
       const rawMode = Boolean(STATE.unblendedRawQpe);
       let rawGrid = STATE.grids[activeSrc] || STATE.grids.WorstCase;
@@ -8570,7 +8688,8 @@
               if (box) box.style.display = STATE.layers[s].cursorReadout ? 'block' : 'none';
             });
           }
-          else if (l === 'flash') refreshFlash();
+          else if (l === 'flash') { refreshFlash(); renderRain(); }
+          else if (l === 'rain') refreshRain();
           else if (l === 'qpeImage' || l === 'liveNexrad') renderQpeCanvasOverlay();
           else if (l === 'cwaBound' || l === 'radars') renderStaticBoundaries();
           else renderDynamicVectorLayers();
@@ -8827,6 +8946,7 @@
             <li><b>HPE (High-Res Precip Estimator):</b> Inverse-range and beam-height weighted multi-radar mosaic across enabled WSR-88D RDAs to reduce single-radar range/overshooting seams.</li>
             <li><b>BIASHPE:</b> Gauge-adjusted HPE scaled by the live Mean-Field Bias (<code>MFB</code>) factor against QC'd rain gauges. The header surfaces <code>#G-R</code> (paired gauge-radar count) beside MFB so forecasters can judge sample support.</li>
             <li><b>Basin Unit Q:</b> the <b>Unit Q</b> button colors each basin by the highest FLASH unit streamflow inside it, using the model picked beside it. The table and popup also give the share of the basin at 200 cfs/mi² or more and the basin average. Grey means no data.</li>
+            <li><b>Rain Rate:</b> the <b>Rain Rate (MRMS)</b> map layer shows how hard it is raining at the newest radar time, in inches per hour. It is not a total and does not change with the time buttons.</li>
             <li><b>FLASH Unit Q:</b> NOAA MRMS FLASH maximum unit streamflow from the CREST, SAC-SMA and Hydrophobic models, in cfs per square mile (CONUS only). It is the peak modeled value from just before the valid time into the next several hours, and does not follow the 15MIN to 24HR buttons.</li>
 <li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor radar-only QPE, read from NOAA's public files. Uses the matching 15-minute, hourly or since-12Z product (30 min is two 15-minute files). If it cannot be loaded, MRMS shows no data and is left out of the blends.</li>
           </ul>
