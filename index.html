@@ -955,7 +955,7 @@
     <div id="lblSmartWeights">SmartBlend Weights: DualPol 20% • Legacy 20% • HPE 20% • BIASHPE 20% • MRMS 20%</div>
   </div>
 
-  <div id="ffgBanner" role="status" style="display:none;flex:none;text-align:center;padding:3px 8px;font:700 12px Consolas,monospace;"></div>
+  <div id="ffgBanner" role="status" style="display:none;flex:none;align-self:center;width:fit-content;max-width:96%;margin:2px auto;text-align:center;padding:1px 10px;border:1px solid;border-radius:10px;font:600 10.5px Consolas,monospace;"></div>
 
   <!-- DUAL SYNCHRONIZED MAP & TABLE WORKSPACE -->
   <main class="workspace-grid">
@@ -4355,14 +4355,14 @@
         if (!rows.length) return;
         const at = Math.min(...rows.map(([, v]) => v.at));
         const when = `${new Date(at).toISOString().slice(11, 16)}Z`, age = ((Date.now() - at) / 3600000).toFixed(1);
-        parts.push(iem ? `BACKUP RFC FFG (${list(rows)}): Iowa State, issued ${when}, ${age} h ago`
-          : `OLD RFC FFG (${list(rows)}): copied ${when}, ${age} h ago`);
+        parts.push(iem ? `Backup FFG ${list(rows)} • Iowa State ${when} (${age} h old)`
+          : `Old FFG ${list(rows)} • NOAA copy ${when} (${age} h old)`);
       });
       if (none.length) parts.push(`NO RFC FFG (${list(none)}): ratios show n/a, not "below guidance"`);
       el.textContent = parts.length ? `⚠ ${parts.join(' • ')}` : '';
       el.style.display = parts.length ? 'block' : 'none';
-      el.style.background = none.length ? '#b91c1c' : '#facc15';
-      el.style.color = none.length ? '#fff' : '#000';
+      el.style.background = none.length ? '#b91c1c' : '#061a2e';
+      el.style.color = none.length ? '#fff' : '#facc15';
     }
 
     // Pure-JS Single-Band 32-Bit IEEE Float (F32) GeoTIFF Reader for NOAA obs/mrms_qpe/ImageServer
