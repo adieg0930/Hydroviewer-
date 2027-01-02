@@ -1,0 +1,51 @@
+name: Look inside the IEM FFG file
+on:
+  push:
+    branches: [ffg-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: pip install -q pygrib numpy
+      - run: |
+          cat > probe.py <<'PY'
+          import urllib.request, time
+          from datetime import datetime, timedelta, timezone
+          import numpy as np, pygrib
+          now = datetime.now(timezone.utc)
+          t = now.replace(hour=now.hour // 6 * 6, minute=0, second=0, microsecond=0)
+          for i in range(8):
+              d = t - timedelta(hours=6 * i)
+              url = f"https://mesonet.agron.iastate.edu/archive/data/{d:%Y/%m/%d}/model/ffg/5kmffg_{d:%Y%m%d%H}.grib2"
+              try:
+                  start = time.time()
+                  data = urllib.request.urlopen(url, timeout=60).read()
+                  print("GOT", url, len(data), "bytes", round(time.time() - start, 1), "s; now", now.isoformat()[:16])
+                  break
+              except Exception as e:
+                  print("no", url, e)
+          else:
+              raise SystemExit("no file")
+          open("ffg.grib2", "wb").write(data)
+          places = {"PAH": (37.07, -88.77), "STO": (38.58, -121.49), "LOX": (34.2, -119.0), "SGX": (33.7, -117.3), "MIA": (25.9, -80.4), "MTR": (37.5, -122.0)}
+          g = pygrib.open("ffg.grib2")
+          first = True
+          for m in g:
+              v = m.values
+              lats, lons = m.latlons()
+              lons = (lons + 180) % 360 - 180
+              if first:
+                  print("grid", m.gridType, m.Ni, m.Nj, "lat", lats.min(), lats.max(), "lon", lons.min(), lons.max())
+                  first = False
+              ok = ~np.ma.getmaskarray(v)
+              print("MSG", m.messagenumber, m.shortName, m.name, m.units, "step", m.stepRange, "lengthOfTimeRange", m["lengthOfTimeRange"] if m.has_key("lengthOfTimeRange") else None,
+                    "dataTime", m.dataDate, m.dataTime, "valid cells", int(ok.sum()), "min", float(v.min()) if ok.any() else None, "max", float(v.max()) if ok.any() else None)
+              for k, (la, lo) in places.items():
+                  j = np.argmin((lats - la) ** 2 + ((lons - lo) * np.cos(np.radians(la))) ** 2)
+                  x = v.ravel()[j]
+                  print("   ", k, "none" if np.ma.is_masked(x) else f"{float(x) / 25.4:.2f} in")
+          PY
+          python3 probe.py
