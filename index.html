@@ -4347,7 +4347,7 @@
       const el = document.getElementById('ffgBanner');
       const names = { 3: '1HR', 7: '3HR', 11: '6HR', 15: '12HR', 19: '24HR' };
       const all = Object.entries(STATE.archiveMode ? {} : STATE.ffgStatus || {});
-      const old = all.filter(([, v]) => v.ok && v.cached), none = all.filter(([, v]) => !v.ok);
+      const old = all.filter(([, v]) => v.ok && v.cached), none = all.filter(([l, v]) => !v.ok && l !== '15' && l !== '19'); // 12 and 24 hr have no backup, so no note for them
       const list = rows => rows.map(([l]) => names[l]).join(', ');
       const parts = [];
       [false, true].forEach(iem => {
