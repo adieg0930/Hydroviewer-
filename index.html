@@ -4233,7 +4233,7 @@
     }
 
     // NOAA's FFG server fails now and then (502/504). Order: NOAA live, then the newest saved copy
-    // (this page's memory or the GitHub collector's), up to 12 hours old. Never invents a value.
+    // (this page's memory, the GitHub collector's, or Iowa State's), up to 12 hours old. Never invents a value.
     const FFG_OLD_MAX = 12 * 3600000;
     const FFG_US = { xmin: -125, xmax: -66, ymin: 24, ymax: 50 }; // area covered by the collector's pictures
 
@@ -4274,12 +4274,51 @@
       } catch (e) { return null; }
     }
 
+    // Second backup: Iowa State's copy of the RFC grids (real values), converted by the GitHub collector
+    async function loadIemFfg(layer, bbox) {
+      try {
+        const resp = await fetchWithTimeout(`data/ffg_iem.json?t=${Date.now()}`, { cache: 'no-store' }, 8000);
+        if (!resp.ok) return null;
+        const meta = await resp.json();
+        if (!meta.layers?.includes(String(layer)) || Date.now() - meta.issued > FFG_OLD_MAX) return null;
+        const pic = await new Promise((res, rej) => {
+          const img = new Image();
+          const t = setTimeout(() => rej(new Error('Image timeout')), 10000);
+          img.onload = () => { clearTimeout(t); res(img); };
+          img.onerror = () => { clearTimeout(t); rej(new Error('Image error')); };
+          img.src = `data/ffg_iem_${layer}.png?t=${meta.issued}`;
+        });
+        const cvs = document.createElement('canvas');
+        cvs.width = pic.width;
+        cvs.height = pic.height;
+        const ctx = cvs.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(pic, 0, 0);
+        const px = ctx.getImageData(0, 0, pic.width, pic.height).data;
+        const [x0, y0, x1, y1] = bbox.split(',').map(Number);
+        const out = new Float32Array(GRID_W * GRID_H);
+        let hits = 0;
+        for (let gy = 0; gy < GRID_H; gy++) {
+          const row = Math.floor((FFG_US.ymax - (y1 - (gy + 0.5) * (y1 - y0) / GRID_H)) / (FFG_US.ymax - FFG_US.ymin) * pic.height);
+          if (row < 0 || row >= pic.height) continue;
+          for (let gx = 0; gx < GRID_W; gx++) {
+            const col = Math.floor((x0 + (gx + 0.5) * (x1 - x0) / GRID_W - FFG_US.xmin) / (FFG_US.xmax - FFG_US.xmin) * pic.width);
+            if (col < 0 || col >= pic.width) continue;
+            const o = (row * pic.width + col) * 4;
+            if (px[o + 3] < 200) continue;
+            out[gy * GRID_W + gx] = (px[o] * 256 + px[o + 1]) / 100;
+            hits++;
+          }
+        }
+        return hits ? { grid: out, at: meta.issued, iem: true } : null;
+      } catch (e) { return null; }
+    }
+
     async function loadFfgGrid(layer, bbox) {
       STATE.ffgCache = STATE.ffgCache || {};
       STATE.ffgStatus = STATE.ffgStatus || {};
       const key = `${layer}|${bbox}`;
       const url = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
-      const done = (res) => { STATE.ffgStatus[layer] = { ok: res.ok, cached: res.cached, at: res.at }; updateFfgBanner(); return res; };
+      const done = (res) => { STATE.ffgStatus[layer] = { ok: res.ok, cached: res.cached, at: res.at, iem: res.iem }; updateFfgBanner(); return res; };
       let saved;
       for (const [n, wait] of [0, 1500, 3000, 5000].entries()) {
         // after two failures use a saved copy rather than keep waiting
@@ -4287,7 +4326,9 @@
           saved = await loadSavedFfg(layer, bbox);
           const mem = STATE.ffgCache[key];
           if (mem && Date.now() - mem.at < FFG_OLD_MAX && (!saved || mem.at > saved.at)) saved = mem;
-          if (saved) return done({ ok: true, grid: saved.grid, cached: true, at: saved.at });
+          const iem = await loadIemFfg(layer, bbox);
+          if (iem && (!saved || iem.at > saved.at)) saved = iem; // whichever is newer
+          if (saved) return done({ ok: true, grid: saved.grid, cached: true, at: saved.at, iem: saved.iem });
         }
         if (wait) await new Promise(r => setTimeout(r, wait));
         try {
@@ -4309,10 +4350,14 @@
       const old = all.filter(([, v]) => v.ok && v.cached), none = all.filter(([, v]) => !v.ok);
       const list = rows => rows.map(([l]) => names[l]).join(', ');
       const parts = [];
-      if (old.length) {
-        const at = Math.min(...old.map(([, v]) => v.at));
-        parts.push(`OLD RFC FFG (${list(old)}): copied ${new Date(at).toISOString().slice(11, 16)}Z, ${((Date.now() - at) / 3600000).toFixed(1)} h ago`);
-      }
+      [false, true].forEach(iem => {
+        const rows = old.filter(([, v]) => !!v.iem === iem);
+        if (!rows.length) return;
+        const at = Math.min(...rows.map(([, v]) => v.at));
+        const when = `${new Date(at).toISOString().slice(11, 16)}Z`, age = ((Date.now() - at) / 3600000).toFixed(1);
+        parts.push(iem ? `BACKUP RFC FFG (${list(rows)}): Iowa State, issued ${when}, ${age} h ago`
+          : `OLD RFC FFG (${list(rows)}): copied ${when}, ${age} h ago`);
+      });
       if (none.length) parts.push(`NO RFC FFG (${list(none)}): ratios show n/a, not "below guidance"`);
       el.textContent = parts.length ? `⚠ ${parts.join(' • ')}` : '';
       el.style.display = parts.length ? 'block' : 'none';
@@ -5394,7 +5439,7 @@
       }
 
       const mrmsLabel = mrmsRes.src;
-      const ffgLabel = !ffgRes.ok ? 'NO FFG' : (ffgRes.cached ? `FFG (saved ${new Date(ffgRes.at).toISOString().slice(11, 16)}Z)` : 'FFG');
+      const ffgLabel = !ffgRes.ok ? 'NO FFG' : (ffgRes.cached ? `FFG (backup ${new Date(ffgRes.at).toISOString().slice(11, 16)}Z)` : 'FFG');
       setDiag('diagMrms', `${mrmsLabel} + ${ffgLabel}`, mrmsRes.ok && ffgRes.ok && !ffgRes.cached ? 'ok' : 'warn');
       if (!ffgRes.ok) showToast('FLASH FLOOD GUIDANCE UNAVAILABLE: ratios and differences show n/a. Do not read this as below FFG.');
     }

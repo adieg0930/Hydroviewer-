@@ -24,6 +24,9 @@ jobs:
         run: python3 collect.py
         env:
           CWAS: "PAH,MTR,LOX"
+      - name: Backup flood guidance from Iowa State
+        continue-on-error: true
+        run: pip install -q pygrib pyproj numpy && python3 ffg_iem.py
       - name: Add the program
         run: cp index.html site/ && if [ -d atlas14 ]; then cp -r atlas14 site/; fi
       - uses: actions/upload-pages-artifact@v3
