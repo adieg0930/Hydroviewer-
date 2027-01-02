@@ -1403,8 +1403,8 @@
       traceDownstreamIds: [],
       multiDurRatios: {}, // { [basinId]: { maxRatio, maxInt, series: [{ int, hours, qpe, ffg, ratio }] } }
       basinTrendHistory: {}, // { [basinId]: [ { ts, int, ratio, qpe } ] }
-      basinExceedStreak: {}, // { [basinId]: count of consecutive runs with ratio >= 100% }
-      basinPrevFfg: {},      // { [basinId]: previous activeFfg }
+      basinAlert: {},        // { [basinId]: streak of radar scans at >= 100% FFG, and the guidance used }
+      scanId: 0,             // newest radar scan time in the last load
       persistedAlertBasins: [],
       ffgJumpGuardedBasins: [],
       gaugeRadarPairs: 0,
@@ -4350,6 +4350,12 @@
     const FFG_OLD_MAX = 12 * 3600000;
     const FFG_US = { xmin: -125, xmax: -66, ymin: 24, ymax: 50 }; // area covered by the collector's pictures
 
+    // NOAA widens the box if the picture's shape differs from it, so match the shape (the reader stretches it to the grid)
+    function ffgRows(bbox) {
+      const [x0, y0, x1, y1] = bbox.split(',').map(Number);
+      return Math.round(GRID_W * (y1 - y0) / (x1 - x0));
+    }
+
     function readFfgPicture(src, crop) {
       return new Promise((res, rej) => {
         const img = new Image();
@@ -4430,7 +4436,7 @@
       STATE.ffgCache = STATE.ffgCache || {};
       STATE.ffgStatus = STATE.ffgStatus || {};
       const key = `${layer}|${bbox}`;
-      const url = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
+      const url = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${ffgRows(bbox)}&imageSR=4326&format=png32&transparent=true&f=image`;
       const done = (res) => { STATE.ffgStatus[layer] = { ok: res.ok, cached: res.cached, at: res.at, iem: res.iem }; updateFfgBanner(); return res; };
       let saved;
       for (const [n, wait] of [0, 1500, 3000, 5000].entries()) {
@@ -6882,16 +6888,18 @@
         }
 
         // 2-scan exceedance persistence (>=100% FFG) & FFG-jump guard (>25% FFG drop)
-        const prevFfg = STATE.basinPrevFfg[b.id];
-        const ffgDropPct = (typeof prevFfg === 'number' && prevFfg > 0.25)
-          ? ((prevFfg - b.activeFfg) / prevFfg) * 100
+        // Only new radar data counts as another scan; a redraw recomputes the current one
+        const alertKey = `${STATE.activeCwa}|${STATE.interval}|${STATE.basinSource}`;
+        let st = STATE.basinAlert[b.id];
+        if (!st || st.key !== alertKey) st = STATE.basinAlert[b.id] = { key: alertKey, scan: STATE.scanId, before: 0, streak: 0 };
+        else if (st.scan !== STATE.scanId) { st.scan = STATE.scanId; st.before = st.streak; st.ffgBefore = st.ffg; }
+        const ffgDropPct = st.ffgBefore > 0.25 && Number.isFinite(b.activeFfg)
+          ? ((st.ffgBefore - b.activeFfg) / st.ffgBefore) * 100
           : 0;
         const isFfgJump = ffgDropPct >= 25.0 && b.ratio >= 100;
-        STATE.basinPrevFfg[b.id] = b.activeFfg;
-
-        const prevStreak = STATE.basinExceedStreak[b.id] || 0;
-        const nextStreak = b.ratio >= 100 ? (prevStreak + 1) : 0;
-        STATE.basinExceedStreak[b.id] = nextStreak;
+        const nextStreak = b.ratio >= 100 ? st.before + 1 : 0;
+        st.streak = nextStreak;
+        st.ffg = b.activeFfg;
 
         const isPersisted = nextStreak >= 2 && !isFfgJump;
         b.exceedStreak = nextStreak;
@@ -8767,6 +8775,8 @@
       ]);
       if (jobId !== STATE.jobCounter) return;
 
+      // Newest radar scan in this load; without radar files, the 5-minute period
+      STATE.scanId = (s3Ok && Math.max(0, ...STATE.s3Packets.map(p => p.scanEpochMs || 0))) || Math.floor(endMs / 300000);
       recomputeAllFfmpBasinsAndRender();
       loadDurationProfile(endMs, jobId).catch(e => console.warn('Duration profile:', e));
     }
@@ -9205,8 +9215,8 @@
 
           <h4 style="color:#72e8ff;margin:10px 0 4px;">6. Alerts and quality flags (flags do not change rainfall)</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>Persistence (2×):</b> a basin must be at or above 100% on two screen updates in a row before it counts for alerting. A redraw counts as an update, so this is not always two new radar scans.</li>
-            <li><b>FFG-jump guard:</b> holds the alert when a basin is over 100% and its guidance dropped 25% or more since the last update.</li>
+            <li><b>Persistence (2×):</b> a basin must be at or above 100% on two radar updates in a row before it counts for alerting. Redraws do not count, and changing the time, source or office starts over.</li>
+            <li><b>FFG-jump guard:</b> holds the alert when a basin is over 100% and its guidance dropped 25% or more since the previous radar update.</li>
             <li><b>HAIL:</b> Legacy is 0.40&quot; or more, at least 0.35&quot; above both DualPol and MRMS, and at least 1.85 times the lower of the two.</li>
             <li><b>BB (bright band):</b> basin 155 to 230 km from the nearest radar with 0.25&quot; or more.</li>
           </ul>
