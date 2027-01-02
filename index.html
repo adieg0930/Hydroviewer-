@@ -909,7 +909,7 @@
       <div class="btn-row" id="ffmpSourceBtns">
         <button class="hva-btn" data-src="DualPol" title="Single/Tri-RDA NEXRAD Level-III DPR (176) / DAA (170) Dual-Pol QPE">DualPol</button>
         <button class="hva-btn" data-src="Legacy" title="NEXRAD Level-III DHR (32) Hybrid-Scan Z=300R^1.4 Legacy QPE">Legacy</button>
-        <button class="hva-btn" data-src="HPE" title="High-Res Precip Estimator: Inverse-Range Weighted Tri-Radar DPR Mosaic">HPE</button>
+        <button class="hva-btn" data-src="HPE" title="Multi-radar mosaic of dual-pol rain: nearest radar, gaps filled from others (see Help)">HPE</button>
         <button class="hva-btn" data-src="BIASHPE" title="Local Rain-Gauge Mean-Field Bias Adjusted HPE">BIASHPE</button>
         <button class="hva-btn" data-src="MRMS" title="NOAA Multi-Radar Multi-Sensor QPE">MRMS</button>
         <button class="hva-btn" data-src="MultiSensor" id="btnMultiSensor" disabled title="MRMS Multi-Sensor: not loaded yet">MultiSensor</button>
@@ -9157,55 +9157,72 @@
 
       document.getElementById('btnHelp').addEventListener('click', () => {
         openModal('HydroViewer Advanced (HVA) — Forecaster Operations & Methods Guide', `
-          <p><b>HydroViewer Advanced (HVA)</b> is a dual-map FFMP, QPE, and flash-flood situational awareness workspace built around NWS WFO <b>Paducah (PAH)</b> with multi-CWA auto-RDA discovery and live/archive telemetry.</p>
+          <p><b>HydroViewer Advanced (HVA)</b> is a dual-map FFMP-style rainfall and flash flood workspace. It starts on WFO <b>Paducah (PAH)</b> and can switch to other offices. It is not AWIPS and has not been checked side by side against it.</p>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">1. Primary Precipitation Sources</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">1. Rainfall sources</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>DualPol:</b> Dual-polarization NEXRAD Level-III QPE from AWS S3 (<code>DPR</code> #176 rate integration for sub-hourly windows; <code>DAA</code> #170 1-hour accumulation for 1HR+ windows).</li>
-            <li><b>Legacy:</b> NEXRAD Level-III <code>DHR</code> (#32) hybrid-scan reflectivity converted via <code>Z = 300 R^1.4</code>. Useful for cross-checking dual-pol dropouts, though more prone to hail and bright-band high bias.</li>
-            <li><b>HPE (High-Res Precip Estimator):</b> Inverse-range and beam-height weighted multi-radar mosaic across enabled WSR-88D RDAs to reduce single-radar range/overshooting seams.</li>
-            <li><b>BIASHPE:</b> Gauge-adjusted HPE scaled by the live Mean-Field Bias (<code>MFB</code>) factor against QC'd rain gauges. The header surfaces <code>#G-R</code> (paired gauge-radar count) beside MFB so forecasters can judge sample support.</li>
-            <li><b>Basin Unit Q:</b> the <b>Unit Q</b> button colors each basin by the highest FLASH unit streamflow inside it, using the model picked beside it. The table and popup also give the share of the basin at 200 cfs/mi² or more and the basin average. Grey means no data.</li>
-            <li><b>Rain Rate:</b> the <b>Rain Rate (MRMS)</b> map layer shows how hard it is raining at the newest radar time, in inches per hour. It is not a total and does not change with the time buttons.</li>
-            <li><b>FLASH Unit Q:</b> NOAA MRMS FLASH maximum unit streamflow from the CREST, SAC-SMA and Hydrophobic models, in cfs per square mile (CONUS only). It is the peak modeled value from just before the valid time into the next several hours, and does not follow the 15MIN to 24HR buttons.</li>
-<li><b>MRMS:</b> NOAA Multi-Radar Multi-Sensor radar-only QPE, read from NOAA's public files. Uses the matching 15-minute, hourly or since-12Z product (30 min is two 15-minute files). If it cannot be loaded, MRMS shows no data and is left out of the blends.</li>
+            <li><b>DualPol:</b> dual-pol rain computed by the radar system, from the nearest radar at each point. 15 and 30 minutes use <code>DPR</code> rain rates; 1 hour and longer add up <code>DAA</code> 1-hour totals. Above 1 hour, a radar missing an hour is left out rather than shown too low.</li>
+            <li><b>Legacy:</b> built here from <code>DHR</code> reflectivity with <code>Z = 300 R^1.4</code> (tropical or stratiform can be selected). Echo under 18 dBZ is ignored (24 in clear-air mode) and reflectivity is capped at 55 dBZ. Scans are sampled, so long windows are coarse.</li>
+            <li><b>HPE:</b> the dual-pol numbers on a grid of about 1.5 km (at PAH). Uses the nearest radar out to 230 km, blends 75/25 with a second radar near 115 km, and borrows another radar with rain if the nearest shows none. It usually looks much like DualPol.</li>
+            <li><b>Terrain HPE (checkbox, off by default):</b> HPE and BIASHPE use the radar whose lowest usable beam (no more than half blocked by terrain) is closest to the ground, worked out from public elevation data. If that radar shows no rain, another with rain is used. There is no 115 km blend. DualPol and Legacy do not change.</li>
+            <li><b>BIASHPE:</b> HPE times the gauge correction of the radar used at that point (see section 4). Where HPE is zero it stays zero.</li>
+            <li><b>MRMS:</b> NOAA radar-only QPE from public files (15 minute, hourly or since-12Z). If it cannot be loaded it shows no data and is left out of the blends.</li>
+            <li><b>MultiSensor:</b> NOAA MRMS Multi-Sensor QPE (Pass 2, otherwise Pass 1), for 1, 3, 6, 12 and 24 hours. Shown on its own and never blended.</li>
           </ul>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">2. Blend &amp; Selection Methods</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">2. Basin values and blends</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>TopPerf:</b> Automatically selects whichever of the 5 primary sources currently has the lowest Mean Absolute Error (MAE) against paired gauges. Button outlines highlight the best (green) and highest-error (red) sources.</li>
-            <li><b>WorstCase:</b> Takes the <b>maximum</b> QPE per HUC basin across the 5 primary sources. Conservative/safety-first mode for flash-flood warning decisions, especially in convective training.</li>
-            <li><b>BestCase:</b> Takes the <b>minimum</b> QPE per HUC basin across the 5 primary sources. Helps bound the low end during hail contamination or bright-band inflation.</li>
-            <li><b>AllBlend:</b> Equal-weight (20% each) arithmetic mean of <code>DualPol</code>, <code>Legacy</code>, <code>HPE</code>, <code>BIASHPE</code>, and <code>MRMS</code>. Smooths single-sensor artifacts at the cost of damping sharp cores.</li>
-            <li><b>SmartBlend:</b> Inverse-bias weighted blend that assigns higher weight to primary sources with lower recent gauge MAE. Hover the <b>SmartBlend</b> button to inspect live weights.</li>
+            <li>A basin value is the plain average of the grid points in the HUC watershed. Blends use DualPol, Legacy, HPE, BIASHPE and MRMS.</li>
+            <li><b>WorstCase:</b> the highest of those basin averages. <b>BestCase:</b> the lowest (least rain, not most accurate).</li>
+            <li><b>AllBlend:</b> simple average. <b>SmartBlend:</b> weighted by 1 / gauge error; hover the button to see the weights.</li>
+            <li><b>TopPerf:</b> the one source with the smallest average gauge error now (green outline; red is the largest).</li>
+            <li>BIASHPE is corrected with gauges and then scored against gauges, so it tends to look better than it would against independent ones. If the bias ribbon shows no gauge comparison, do not trust TopPerf or SmartBlend: they fall back on earlier or built-in errors.</li>
+            <li><b>Ratio</b> is rain divided by flash flood guidance; <b>Diff</b> is rain minus guidance. <b>ARI</b> compares basin rain with NOAA Atlas 14 return periods, where Atlas 14 covers the area.</li>
+            <li><b>Unit Q:</b> colors each basin by the highest FLASH unit streamflow inside it, for the model picked beside it. The table and popup add the share at 200 cfs/mi² or more and the basin average. Grey means no data.</li>
           </ul>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">3. Time Intervals, Multi-Duration MaxR &amp; Sparklines</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">3. Times and flash flood guidance</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>Intervals:</b> Supports <code>15MIN</code>, <code>30MIN</code>, <code>1HR</code>, <code>3HR</code>, <code>6HR</code>, <code>12HR</code>, <code>24HR</code>, and <code>12z-12z</code>. Sub-hourly windows prioritize <code>DPR</code> rate integration and scale sub-hourly FFG/Atlas-14 proxies.</li>
-            <li><b>Multi-Duration MaxR &amp; Sparklines:</b> Basin popups and the Basin Table compute a 7-duration ratio profile (15m–24h) and <code>MaxR</code> peak so short-fuse cloudbursts aren't masked by longer windows, alongside a recent run-to-run trend trail.</li>
+            <li>Live windows are rolling and end now. Radar files arrive a few minutes late, so sources can end at slightly different minutes.</li>
+            <li><b>12z-12z</b> runs from the last 12Z (at least 1 hour). DualPol, HPE and BIASHPE use whole-hour files, so they can differ from the window by up to about half an hour. Legacy and MRMS do not round this way.</li>
+            <li>Guidance comes in 1, 3, 6, 12 and 24 hours; 15 and 30 minutes compare against 1-hour guidance. It is read from the colors of a NOAA map image, so each value is the middle of its color range.</li>
+            <li>If NOAA fails, the newest saved NOAA copy or Iowa State copy up to 12 hours old is used (24 hour may have none), and a banner under the bias ribbon says so. Archive mode has no guidance.</li>
+            <li><b>MaxR and duration bars:</b> real MRMS rain against guidance for 1, 3, 6, 12 and 24 hours where both load. The selected view is counted if it is higher.</li>
           </ul>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">4. Alerting Guardrails &amp; QA Flags</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">4. Gauges and bias</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>2-Scan Persistence (<code>2×</code>):</b> Requires &ge;100% FFG across at least two consecutive runs before arming audible/toast escalation (first-run hits show <code>1/2 SCAN WATCH</code>).</li>
-            <li><b>FFG-Jump Guard (<code>FFGΔ</code>):</b> Holds audible alerts when a basin crosses 100% primarily due to a &ge;25% drop in FFG from the prior run.</li>
-            <li><b>Hail Guard (<code>HAIL</code>):</b> Flags basins where <code>Legacy</code> (DHR) is &ge;0.40&quot;, exceeds both <code>DualPol</code> and <code>MRMS</code> by &ge;0.35&quot;, and is &ge;1.85&times; the lower reference.</li>
-            <li><b>Bright-Band Guard (<code>BB</code>):</b> Flags basins 155–230 km from an active radar with &ge;0.25&quot; QPE where freezing-level / melting-layer rings may skew totals.</li>
+            <li>Gauges are airport (ASOS/AWOS) and DCP reports inside the CWA. DCP totals are start-to-end differences or sums of hourly values. A star marks a gauge whose timing does not line up with the window.</li>
+            <li>A gauge far above radar with no support from neighbours is flagged and left out. You can set any gauge to Use, Ignore or Auto.</li>
+            <li>Each radar has its own bias factor: total gauge rain / total radar rain from matched 1-hour pairs, looking back up to 12 hours for 10 pairs. It is limited to 0.50 to 1.60, and is 1.00 with fewer than 10 pairs. Not applied in archive mode.</li>
           </ul>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">HVA vs. AWIPS / RPG / RDA: HPE &amp; BIASHPE Differences</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">5. Map layers</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>HPE (Mosaic &amp; Tilt Selection):</b> Operational AWIPS/RPG HPE builds a 1-km mosaic from site-adapted radar products using RPG coverage masks, terrain/DEM beam-blockage tables, and height-of-lowest-tilt/outage logic. HVA emulates this client-side on a 480&times;360 grid using a nearest-radar mosaic with outage fallback to the next-nearest active radar, a light <code>0.75/0.25</code> seam blend near ~115 km, and a 4/3 Earth beam-height table (<code>BEAM_BLOCKAGE_TABLES</code> defaults to 0 without live RPG blockage exports).</li>
-            <li><b>BIASHPE (MFB &amp; Pairing):</b> Each radar gets its own mean-field bias (gauge total / radar total) from 1-hour airport and DCP gauge amounts and 1-hour radar amounts, looking back up to 12 hours for 10 rainy pairs, otherwise <code>1.00&times;</code>. It is applied to the HPE cells nearest that radar. It multiplies radar rain, so it cannot add rain where HPE is zero. AWIPS uses its own MPE/RFC bias tables and gauge QC, so values will differ.</li>
-            <li><b>RDA Hardware Sheets vs. Adaptation:</b> Embedded <code>RDA_HARDWARE_TABLES</code> records (frequency, gain, noise floors, spectrum filter, <code>PL-*</code> losses) are static hardware/calibration diagnostics, not scan-to-scan terrain blockage tables.</li>
+            <li><b>Rain Rate (MRMS):</b> how hard it is raining at the newest radar time, in inches per hour. Not a total.</li>
+            <li><b>FLASH Unit Q:</b> MRMS FLASH maximum unit streamflow (CREST, SAC-SMA, Hydrophobic), cfs per square mile, CONUS only. It covers a peak from just before the model run into the following hours and does not follow the time buttons.</li>
           </ul>
 
-          <h4 style="color:#72e8ff;margin:10px 0 4px;">5. Basin Traces, Tables &amp; Archive Mode</h4>
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">6. Alerts and quality flags (flags do not change rainfall)</h4>
           <ul style="padding-left:18px;line-height:1.5;">
-            <li><b>Upstream / Downstream Traces:</b> Clicking a HUC basin highlights <b>upstream</b> basins in whitish shading (<code>UP</code>) and <b>downstream</b> basins in dark charcoal/grey (<code>DN</code>) using WBD <code>toHuc</code> topology when available (with an adjacent-ring spatial fallback). Click <b>Clear</b> in the popup to remove traces and close popups.</li>
-            <li><b>Tables &amp; Hydrographs:</b> Switch Left/Right panes independently between Map, Basin Table, Stream Table (hover for NWPS stageflow overlay), and WWA Table.</li>
-            <li><b>Archive Mode:</b> Toggle in Panel 1 to replay historical events (such as <code>20230719_1200</code> Mayfield KY) from S3 Level-III packets.</li>
+            <li><b>Persistence (2×):</b> a basin must be at or above 100% on two screen updates in a row before it counts for alerting. A redraw counts as an update, so this is not always two new radar scans.</li>
+            <li><b>FFG-jump guard:</b> holds the alert when a basin is over 100% and its guidance dropped 25% or more since the last update.</li>
+            <li><b>HAIL:</b> Legacy is 0.40&quot; or more, at least 0.35&quot; above both DualPol and MRMS, and at least 1.85 times the lower of the two.</li>
+            <li><b>BB (bright band):</b> basin 155 to 230 km from the nearest radar with 0.25&quot; or more.</li>
+          </ul>
+
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">7. How this differs from AWIPS</h4>
+          <ul style="padding-left:18px;line-height:1.5;">
+            <li><b>HPE:</b> AWIPS builds a 1 km multi-radar mosaic using its own coverage and blockage tables and local settings. HVA uses simpler rules on a coarser grid.</li>
+            <li><b>Bias HPE:</b> AWIPS takes mean-field biases from MPE (RFC or office values) with quality-controlled hourly gauges. HVA computes its own from public gauges.</li>
+            <li><b>Basins and guidance:</b> HVA uses USGS HUC watersheds and guidance read from a map image, not the official FFMP basin set and grids. Expect similar patterns, not matching numbers.</li>
+          </ul>
+
+          <h4 style="color:#72e8ff;margin:10px 0 4px;">8. Traces, tables and archive</h4>
+          <ul style="padding-left:18px;line-height:1.5;">
+            <li>Clicking a basin shades <b>upstream</b> (<code>UP</code>, whitish) and <b>downstream</b> (<code>DN</code>, dark) basins. <b>Clear</b> in the popup removes them.</li>
+            <li>Each side can show the Map, Basin Table, Stream Table (hover for the hydrograph) or WWA Table.</li>
+            <li><b>Archive Mode</b> replays past events from stored Level-III files.</li>
           </ul>
         `);
       });
