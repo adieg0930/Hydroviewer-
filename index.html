@@ -759,7 +759,6 @@
         <button id="btnRefresh" class="hva-btn" style="margin-left:4px;padding:1px 5px;">Refresh <span id="lblCountdown">(5:00)</span></button>
       </div>
       <div class="btn-row" style="gap:4px;">
-        <label title="Unchecked: IEM (airport + DCP gauges). Checked: NWS API (airport gauges only)."><input type="checkbox" id="chkNwsObs" /> Use NWS API for gauges (airports only)</label>
           <label style="display:flex;align-items:center;gap:3px;font-size:10px;font-weight:800;color:#72e8ff;cursor:pointer;">
           <input type="checkbox" id="chkArchive" /> Archive Mode
         </label>
@@ -6136,7 +6135,7 @@
 
       const bboxStr = `${CWA_BBOX.xmin.toFixed(3)},${CWA_BBOX.ymin.toFixed(3)},${CWA_BBOX.xmax.toFixed(3)},${CWA_BBOX.ymax.toFixed(3)}`;
       const obsProblems = [];
-      const useNws = readStored('hva_obs_nws') === '1';
+      const useNws = false; // checkbox removed: always IEM / collector gauges
 
       const iemUrl  = `https://mesonet.agron.iastate.edu/api/1/currents.json?wfo=${encodeURIComponent(STATE.activeCwa)}`;
       const nwpsUrl = 'https://api.water.noaa.gov/nwps/v1/gauges?' + new URLSearchParams({
@@ -9131,9 +9130,6 @@
       initMaps();
       bindEvents();
       startCronTimer();
-      const chkNws = document.getElementById('chkNwsObs');
-      chkNws.checked = readStored('hva_obs_nws') === '1';
-      chkNws.addEventListener('change', () => { writeStored('hva_obs_nws', chkNws.checked ? '1' : '0'); runFullHydroPipeline(); });
       document.getElementById('chkArchive')
       populateCwaDropdown();
       await loadOfficialCwaAndCounties('PAH', false);
