@@ -955,6 +955,8 @@
     <div id="lblSmartWeights">SmartBlend Weights: DualPol 20% • Legacy 20% • HPE 20% • BIASHPE 20% • MRMS 20%</div>
   </div>
 
+  <div id="ffgBanner" role="status" style="display:none;flex:none;text-align:center;padding:3px 8px;font:700 12px Consolas,monospace;"></div>
+
   <!-- DUAL SYNCHRONIZED MAP & TABLE WORKSPACE -->
   <main class="workspace-grid">
 
@@ -4230,39 +4232,92 @@
       return { out, hits };
     }
 
-    // NOAA's FFG server fails now and then (502), so try several times, then fall back to
-    // the last good copy for this office (up to 6 hours old). Never invents a value.
+    // NOAA's FFG server fails now and then (502/504). Order: NOAA live, then the newest saved copy
+    // (this page's memory or the GitHub collector's), up to 12 hours old. Never invents a value.
+    const FFG_OLD_MAX = 12 * 3600000;
+    const FFG_US = { xmin: -125, xmax: -66, ymin: 24, ymax: 50 }; // area covered by the collector's pictures
+
+    function readFfgPicture(src, crop) {
+      return new Promise((res, rej) => {
+        const img = new Image();
+        img.crossOrigin = 'Anonymous';
+        const t = setTimeout(() => rej(new Error('Image timeout')), 10000);
+        img.onerror = () => { clearTimeout(t); rej(new Error('Image error')); };
+        img.onload = () => {
+          clearTimeout(t);
+          try {
+            const cvs = document.createElement('canvas');
+            cvs.width = GRID_W;
+            cvs.height = GRID_H;
+            const ctx = cvs.getContext('2d', { willReadFrequently: true });
+            ctx.imageSmoothingEnabled = false;
+            if (crop) { // cut this office's box out of the lower-48 picture
+              const [x0, y0, x1, y1] = crop;
+              const kx = img.width / (FFG_US.xmax - FFG_US.xmin), ky = img.height / (FFG_US.ymax - FFG_US.ymin);
+              ctx.drawImage(img, (x0 - FFG_US.xmin) * kx, (FFG_US.ymax - y1) * ky, (x1 - x0) * kx, (y1 - y0) * ky, 0, 0, GRID_W, GRID_H);
+            } else ctx.drawImage(img, 0, 0, GRID_W, GRID_H);
+            res(decodeFfgPixels(ctx.getImageData(0, 0, GRID_W, GRID_H).data));
+          } catch (e) { rej(e); }
+        };
+        img.src = src;
+      });
+    }
+
+    async function loadSavedFfg(layer, bbox) {
+      try {
+        const resp = await fetchWithTimeout(`data/ffg.json?t=${Date.now()}`, { cache: 'no-store' }, 8000);
+        if (!resp.ok) return null;
+        const at = (await resp.json())?.[layer];
+        if (!at || Date.now() - at > FFG_OLD_MAX) return null;
+        const { out, hits } = await readFfgPicture(`data/ffg_${layer}.png?t=${at}`, bbox.split(',').map(Number));
+        return hits ? { grid: out, at } : null;
+      } catch (e) { return null; }
+    }
+
     async function loadFfgGrid(layer, bbox) {
       STATE.ffgCache = STATE.ffgCache || {};
+      STATE.ffgStatus = STATE.ffgStatus || {};
       const key = `${layer}|${bbox}`;
       const url = `https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export?bbox=${bbox}&bboxSR=4326&layers=show:${layer}&size=${GRID_W},${GRID_H}&imageSR=4326&format=png32&transparent=true&f=image`;
+      const done = (res) => { STATE.ffgStatus[layer] = { ok: res.ok, cached: res.cached, at: res.at }; updateFfgBanner(); return res; };
+      let saved;
       for (const [n, wait] of [0, 1500, 3000, 5000].entries()) {
+        // after two failures use a saved copy rather than keep waiting
+        if (n === 2) {
+          saved = await loadSavedFfg(layer, bbox);
+          const mem = STATE.ffgCache[key];
+          if (mem && Date.now() - mem.at < FFG_OLD_MAX && (!saved || mem.at > saved.at)) saved = mem;
+          if (saved) return done({ ok: true, grid: saved.grid, cached: true, at: saved.at });
+        }
         if (wait) await new Promise(r => setTimeout(r, wait));
         try {
-          const img = new Image();
-          img.crossOrigin = 'Anonymous';
-          await new Promise((res, rej) => {
-            const t = setTimeout(() => rej(new Error('Image timeout')), 10000);
-            img.onload = () => { clearTimeout(t); res(); };
-            img.onerror = () => { clearTimeout(t); rej(new Error('Image error')); };
-            // time stamp stops the browser reusing an old guidance picture
-            img.src = `${url}&_=${n ? Date.now() : Math.floor(Date.now() / 900000)}`;
-          });
-          const cvs = document.createElement('canvas');
-          cvs.width = GRID_W;
-          cvs.height = GRID_H;
-          const ctx = cvs.getContext('2d', { willReadFrequently: true });
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(img, 0, 0, GRID_W, GRID_H);
-          const { out, hits } = decodeFfgPixels(ctx.getImageData(0, 0, GRID_W, GRID_H).data);
+          // time stamp stops the browser reusing an old guidance picture
+          const { out, hits } = await readFfgPicture(`${url}&_=${n ? Date.now() : Math.floor(Date.now() / 900000)}`);
           if (!hits) continue;
           STATE.ffgCache[key] = { grid: out, at: Date.now() };
-          return { ok: true, grid: out, cached: false };
+          return done({ ok: true, grid: out, cached: false });
         } catch (e) {}
       }
-      const old = STATE.ffgCache[key];
-      if (old && Date.now() - old.at < 6 * 3600000) return { ok: true, grid: old.grid, cached: true, at: old.at };
-      return { ok: false, grid: new Float32Array(GRID_W * GRID_H), cached: false };
+      return done({ ok: false, grid: new Float32Array(GRID_W * GRID_H), cached: false });
+    }
+
+    // Warns whenever ratios are using old guidance, or have none
+    function updateFfgBanner() {
+      const el = document.getElementById('ffgBanner');
+      const names = { 3: '1HR', 7: '3HR', 11: '6HR', 15: '12HR', 19: '24HR' };
+      const all = Object.entries(STATE.archiveMode ? {} : STATE.ffgStatus || {});
+      const old = all.filter(([, v]) => v.ok && v.cached), none = all.filter(([, v]) => !v.ok);
+      const list = rows => rows.map(([l]) => names[l]).join(', ');
+      const parts = [];
+      if (old.length) {
+        const at = Math.min(...old.map(([, v]) => v.at));
+        parts.push(`OLD RFC FFG (${list(old)}): copied ${new Date(at).toISOString().slice(11, 16)}Z, ${((Date.now() - at) / 3600000).toFixed(1)} h ago`);
+      }
+      if (none.length) parts.push(`NO RFC FFG (${list(none)}): ratios show n/a, not "below guidance"`);
+      el.textContent = parts.length ? `⚠ ${parts.join(' • ')}` : '';
+      el.style.display = parts.length ? 'block' : 'none';
+      el.style.background = none.length ? '#b91c1c' : '#facc15';
+      el.style.color = none.length ? '#fff' : '#000';
     }
 
     // Pure-JS Single-Band 32-Bit IEEE Float (F32) GeoTIFF Reader for NOAA obs/mrms_qpe/ImageServer
@@ -5293,6 +5348,8 @@
       const bboxStr = `${GRID_BBOX.xmin},${GRID_BBOX.ymin},${GRID_BBOX.xmax},${GRID_BBOX.ymax}`;
       const ffgGrid = STATE.grids.FFG;
       ffgGrid.fill(0); // 0 = no guidance
+      STATE.ffgStatus = {};
+      updateFfgBanner();
 
       if (STATE.archiveMode) {
         setDiag('diagMrms', `Archive MRMS RadarOnly (${STATE.interval}): Fetching S3...`, 'busy');

@@ -190,8 +190,68 @@ def dcp(cwa, states, shapes, old):
         return {"source": "IEM", **collect_dcp(sites)}
 
 
+FFG_URL = ("https://mapservices.weather.noaa.gov/raster/rest/services/precip/rfc_gridded_ffg/MapServer/export"
+           "?bbox=-125,24,-66,50&bboxSR=4326&imageSR=4326&size=2360,1040&format=png32&transparent=true&f=image&layers=show:")
+
+
+def site_base():
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return ""
+    owner, name = repo.split("/", 1)
+    base = f"https://{owner.lower()}.github.io"
+    return base if name.lower() == f"{owner.lower()}.github.io" else f"{base}/{name}"
+
+
+def get_bytes(url, timeout=45):
+    req = urllib.request.Request(url, headers={"User-Agent": "HydroViewer-collector (GitHub Actions)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def is_picture(data):
+    # a blank or error reply is tiny or not a PNG, and must not replace a good copy
+    return data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 15000
+
+
+def collect_ffg():
+    """Lower-48 copies of RFC gridded flash flood guidance, used by the page when NOAA is down.
+    Each deploy replaces the whole site, so the last good copy is carried forward."""
+    base, times, noaa_up = site_base(), {}, True
+    try:
+        old = json.loads(get_bytes(f"{base}/data/ffg.json?t={now_ms()}", 20))
+    except Exception:
+        old = {}
+    for layer in ("3", "7", "11", "15", "19"):
+        data, at = None, old.get(layer)
+        fresh = at and now_ms() - at < 30 * 60000
+        if noaa_up and not fresh:
+            try:
+                got = get_bytes(FFG_URL + layer)
+                if not is_picture(got):
+                    raise RuntimeError(f"unusable reply, {len(got)} bytes")
+                data, at = got, now_ms()
+                print(f"FFG layer {layer}: OK, {len(got)} bytes")
+            except Exception as exc:
+                print(f"::warning::FFG layer {layer}: {exc}")
+                noaa_up = False  # do not spend the job's time limit on a server that is down
+        if data is None and at:
+            try:
+                got = get_bytes(f"{base}/data/ffg_{layer}.png?t={at}", 30)
+                data = got if is_picture(got) else None
+            except Exception as exc:
+                print(f"::warning::FFG layer {layer}: last copy not readable: {exc}")
+        if data:
+            with open(f"{OUT}/ffg_{layer}.png", "wb") as fh:
+                fh.write(data)
+            times[layer] = at
+    with open(f"{OUT}/ffg.json", "w") as fh:
+        json.dump(times, fh)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
+    collect_ffg()
     good = 0
     for cwa in CWAS:
         old, result = previous(cwa), {"cwa": cwa}
